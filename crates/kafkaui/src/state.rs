@@ -325,6 +325,12 @@ impl AppState {
     // -------------------------------------------------------------------- MCP
 
     pub fn start_mcp(&mut self, cx: &mut Context<Self>) {
+        self.start_mcp_attempt(0, cx);
+    }
+
+    /// Starts the MCP server; when the port is still held (previous instance
+    /// quitting after an update), retries a few times.
+    fn start_mcp_attempt(&mut self, attempt: u32, cx: &mut Context<Self>) {
         self.mcp_server = None;
         match McpServer::start(&self.mcp_settings, self.slot.clone(), self.mcp_status.clone()) {
             Ok(server) => {
@@ -338,7 +344,20 @@ impl AppState {
                 }
                 self.mcp_server = Some(server);
             }
-            Err(error) => log::warn!("MCP server: {error}"),
+            Err(error) => {
+                log::warn!("MCP server: {error}");
+                if attempt < 5 {
+                    cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(2)).await;
+                        let _ = this.update(cx, |this, cx| {
+                            if this.mcp_settings.enabled && this.mcp_server.is_none() {
+                                this.start_mcp_attempt(attempt + 1, cx);
+                            }
+                        });
+                    })
+                    .detach();
+                }
+            }
         }
         cx.notify();
     }

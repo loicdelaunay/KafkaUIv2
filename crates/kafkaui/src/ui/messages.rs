@@ -203,6 +203,9 @@ impl MessageView {
             },
         ));
         subscriptions.push(cx.observe(&state, |this: &mut Self, state, cx| {
+            if this.live.is_some() && !state.read(cx).is_connected() {
+                this.stop_live(cx);
+            }
             let max_rows = state.read(cx).prefs.max_rows;
             if max_rows != this.max_rows {
                 this.max_rows = max_rows;

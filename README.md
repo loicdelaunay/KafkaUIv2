@@ -11,6 +11,11 @@
 
 ---
 
+<p align="center">
+  <img src="docs/screenshots/connexion.jpg" width="49%" alt="Connexion">
+  <img src="docs/screenshots/reglages.jpg" width="49%" alt="Réglages">
+</p>
+
 ## Fonctionnalités
 
 | Domaine | Ce que fait KafkaUI |
@@ -46,7 +51,7 @@ changelog, et un clic installe la mise à jour puis redémarre l'application.
 
 ## Serveur MCP
 
-Activé par défaut sur `http://localhost:4318/mcp` (réglable dans **Réglages › Serveur MCP**), protégé par un jeton
+Activé par défaut sur `http://127.0.0.1:4318/mcp` (réglable dans **Réglages › Serveur MCP**), protégé par un jeton
 Bearer. Exemple de configuration VS Code (`.vscode/mcp.json`) — le bouton « Copier la config client » la génère :
 
 ```json
@@ -54,7 +59,7 @@ Bearer. Exemple de configuration VS Code (`.vscode/mcp.json`) — le bouton « C
   "servers": {
     "kafkaui": {
       "type": "http",
-      "url": "http://localhost:4318/mcp",
+      "url": "http://127.0.0.1:4318/mcp",
       "headers": { "Authorization": "Bearer <jeton>" }
     }
   }

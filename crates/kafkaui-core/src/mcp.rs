@@ -39,7 +39,7 @@ impl Default for McpSettings {
 
 impl McpSettings {
     pub fn url(&self) -> String {
-        format!("http://localhost:{}{ENDPOINT}", if self.port == 0 { DEFAULT_PORT } else { self.port })
+        format!("http://127.0.0.1:{}{ENDPOINT}", if self.port == 0 { DEFAULT_PORT } else { self.port })
     }
 }
 
@@ -132,7 +132,7 @@ impl McpServer {
             error
         })?;
         let port = server.server_addr().to_ip().map(|a| a.port()).unwrap_or(settings.port);
-        let url = format!("http://localhost:{port}{ENDPOINT}");
+        let url = format!("http://127.0.0.1:{port}{ENDPOINT}");
         let server = Arc::new(server);
         let stop = Arc::new(AtomicBool::new(false));
         let context = Arc::new(Context {

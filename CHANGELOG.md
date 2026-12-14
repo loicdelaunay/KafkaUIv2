@@ -4,7 +4,7 @@ Toutes les évolutions notables de KafkaUI. Le format suit [Keep a Changelog](ht
 et le projet respecte le [versionnage sémantique](https://semver.org/lang/fr/).
 La section de chaque version sert de notes de release (et de changelog affiché par l'auto-updater).
 
-## [1.0.0]
+## [1.0.0] - 2026-12-14
 
 Réécriture complète de KafkaUI en Rust (GPUI / GPUI Kit) avec une interface Material Design 3.
 

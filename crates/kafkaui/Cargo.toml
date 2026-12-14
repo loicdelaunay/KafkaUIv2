@@ -25,6 +25,7 @@ anyhow = "1"
 async-channel = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 lsp-types = "0.97"
+semver = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
 [build-dependencies]

@@ -49,21 +49,25 @@ impl CompletionProvider for EnumCompletion {
         &self,
         text: &Rope,
         offset: usize,
-        _trigger: CompletionContext,
+        trigger: CompletionContext,
         _window: &mut Window,
         _cx: &mut App,
     ) -> Task<anyhow::Result<CompletionResponse>> {
         let empty = || Task::ready(Ok(CompletionResponse::Array(Vec::new())));
         let source = text.to_string();
+        log::debug!("enum completion requested at {offset} ({} hint(s))", self.hints.borrow().len());
         let Some(context) = json_value_context(&source, offset) else {
             return empty();
         };
         let hints = self.hints.borrow();
         let Some(hint) = hints.iter().find(|h| h.path_string().eq_ignore_ascii_case(&context.path)) else {
+            log::debug!("no enum for path '{}'", context.path);
             return empty();
         };
         let typed_end = offset.clamp(context.content_start, context.content_end);
-        let typed = source[context.content_start..typed_end].to_lowercase();
+        // Ctrl+Space lists every value; typing filters by prefix.
+        let invoked = trigger.trigger_kind == lsp_types::CompletionTriggerKind::INVOKED;
+        let typed = if invoked { String::new() } else { source[context.content_start..typed_end].to_lowercase() };
         let start = text.offset_to_position(context.content_start);
         let end = text.offset_to_position(context.content_end);
         let items = hint

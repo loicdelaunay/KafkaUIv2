@@ -474,6 +474,22 @@ impl AppState {
         );
     }
 
+    /// Debug helper (`--demo-update`): shows the update card with a fake release.
+    #[cfg(debug_assertions)]
+    pub fn demo_update(&mut self, cx: &mut Context<Self>) {
+        self.update = UpdateState::Available(ReleaseInfo {
+            version: semver::Version::new(9, 9, 9),
+            tag: "v9.9.9".into(),
+            name: "KafkaUI v9.9.9".into(),
+            notes: "### Nouveautés\n- **Recherche** : nouveaux filtres par en-tête.\n- Export CSV des messages.\n\n### Corrections\n- Le live reprend automatiquement après une coupure réseau.".into(),
+            html_url: String::new(),
+            published_at: Some("2026-12-14T10:00:00Z".into()),
+            asset: None,
+        });
+        self.update_card_open = true;
+        cx.notify();
+    }
+
     /// After an update (or a new version started for the first time), shows
     /// the "what's new" card with the release notes of the running version.
     pub fn check_whats_new(&mut self, cx: &mut Context<Self>) {

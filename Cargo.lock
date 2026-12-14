@@ -3914,6 +3914,7 @@ dependencies = [
  "log",
  "lsp-types",
  "material-colors",
+ "semver",
  "serde",
  "serde_json",
  "winresource",

@@ -1,0 +1,61 @@
+syntax = "proto3";
+
+package shop.v1;
+
+import "google/protobuf/timestamp.proto";
+
+// Commande client (exemple pour le préchargement de templates dans le Producer).
+message OrderEvent {
+  string order_id = 1;
+  OrderStatus status = 2;
+  double amount = 3;
+  Currency currency = 4;
+  Customer customer = 5;
+  repeated OrderLine lines = 6;
+  map<string, string> attributes = 7;
+  google.protobuf.Timestamp created_at = 8;
+  oneof payment {
+    CardPayment card = 9;
+    string voucher_code = 10;
+  }
+}
+
+message Customer {
+  int64 id = 1;
+  string city = 2;
+  Segment segment = 3;
+
+  enum Segment {
+    SEGMENT_UNSPECIFIED = 0;
+    RETAIL = 1;
+    PRO = 2;
+    VIP = 3;
+  }
+}
+
+message OrderLine {
+  string sku = 1;
+  int32 qty = 2;
+}
+
+message CardPayment {
+  string brand = 1;
+  string last4 = 2;
+}
+
+enum OrderStatus {
+  ORDER_STATUS_UNSPECIFIED = 0;
+  CREATED = 1;
+  PAID = 2;
+  PREPARING = 3;
+  SHIPPED = 4;
+  DELIVERED = 5;
+  CANCELLED = 6;
+}
+
+enum Currency {
+  CURRENCY_UNSPECIFIED = 0;
+  EUR = 1;
+  USD = 2;
+  GBP = 3;
+}

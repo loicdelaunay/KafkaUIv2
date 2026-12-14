@@ -81,6 +81,13 @@ cargo test -p kafkaui-core                   # tests unitaires du cœur
 cargo build --release -p kafkaui             # exe autonome dans target/release/kafkaui.exe
 ```
 
+Données de démo (topics JSON / texte / binaire, `--live` pour un flux continu) et schémas `.proto` d'exemple
+dans `examples/proto` pour le Producer :
+
+```powershell
+cargo run -p kafkaui-core --example seed -- localhost:9092 --live
+```
+
 Tests d'intégration contre un vrai broker (exécutés en CI avec Kafka 4.1) :
 
 ```powershell

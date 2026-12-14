@@ -73,6 +73,15 @@ impl TopicPage {
                 this.overview_loading = false;
                 match result {
                     Ok(overview) => {
+                        // Keep the topic header / topics list counters in sync.
+                        let total = overview.total_messages();
+                        let name = overview.topic.clone();
+                        AppState::global(cx).update(cx, |state, cx| {
+                            if let Some(stats) = state.stats.get_mut(&name) {
+                                stats.messages = total;
+                                cx.notify();
+                            }
+                        });
                         this.overview = Some(overview);
                         this.overview_error = None;
                     }

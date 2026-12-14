@@ -373,19 +373,21 @@ impl TemplatesPage {
 
     fn render_shortcuts(&self, m: &M3, cx: &mut Context<Self>) -> AnyElement {
         if self.templates.is_empty() {
-            return empty_state(
-                m,
-                IconName::Zap,
-                "Aucun raccourci",
-                "Créez un raccourci pour envoyer un message prédéfini en un clic.",
-                Some(
-                    Btn::filled("first-template", "Nouveau raccourci")
-                        .icon(IconName::Plus)
-                        .on_click(cx.listener(|this, _, window, cx| this.edit_template(None, window, cx)))
-                        .into_any_element(),
-                ),
-            )
-            .into_any_element();
+            return div()
+                .h(px(420.))
+                .child(empty_state(
+                    m,
+                    IconName::Zap,
+                    "Aucun raccourci",
+                    "Créez un raccourci pour envoyer un message prédéfini en un clic.",
+                    Some(
+                        Btn::filled("first-template", "Nouveau raccourci")
+                            .icon(IconName::Plus)
+                            .on_click(cx.listener(|this, _, window, cx| this.edit_template(None, window, cx)))
+                            .into_any_element(),
+                    ),
+                ))
+                .into_any_element();
         }
         div()
             .flex()
@@ -527,18 +529,20 @@ impl TemplatesPage {
                 .gap(px(16.))
                 .size_full()
                 .child(toolbar)
-                .child(empty_state(
-                    m,
-                    IconName::Gauge,
-                    "Aucune surveillance",
-                    "Ajoutez une carte pour suivre en direct une propriété JSON des derniers messages d'un topic.",
-                    Some(
-                        Btn::filled("first-watch", "Nouvelle surveillance")
-                            .icon(IconName::Plus)
-                            .on_click(cx.listener(|this, _, window, cx| this.edit_watch(None, window, cx)))
-                            .into_any_element(),
-                    ),
-                ))
+                .child(
+                    div().h(px(420.)).child(empty_state(
+                        m,
+                        IconName::Gauge,
+                        "Aucune surveillance",
+                        "Ajoutez une carte pour suivre en direct une propriété JSON des derniers messages d'un topic.",
+                        Some(
+                            Btn::filled("first-watch", "Nouvelle surveillance")
+                                .icon(IconName::Plus)
+                                .on_click(cx.listener(|this, _, window, cx| this.edit_watch(None, window, cx)))
+                                .into_any_element(),
+                        ),
+                    )),
+                )
                 .into_any_element();
         }
         div()

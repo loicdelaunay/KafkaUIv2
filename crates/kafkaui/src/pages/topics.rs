@@ -271,6 +271,7 @@ impl Render for TopicsPage {
                         let delete_name = name.clone();
                         div()
                             .id(("topic-row", index))
+                            .w_full()
                             .group("topic-row")
                             .flex()
                             .items_center()
@@ -355,8 +356,8 @@ impl Render for TopicsPage {
                                     .justify_end()
                                     .gap(px(2.))
                                     .pr(px(8.))
-                                    .invisible()
-                                    .group_hover("topic-row", |s| s.visible())
+                                    .opacity(0.)
+                                    .group_hover("topic-row", |s| s.opacity(1.))
                                     .child(
                                         IconBtn::new(("produce", index), IconName::Send)
                                             .dense()

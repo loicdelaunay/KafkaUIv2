@@ -1,0 +1,19 @@
+syntax = "proto3";
+
+package iot.v1;
+
+message SensorReading {
+  string device = 1;
+  Reading data = 2;
+  Unit unit = 3;
+
+  message Reading {
+    double temperature = 1;
+    double humidity = 2;
+  }
+
+  enum Unit {
+    C = 0;
+    F = 1;
+  }
+}

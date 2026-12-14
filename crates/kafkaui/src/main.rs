@@ -19,6 +19,7 @@ use crate::shell::{
 };
 use crate::state::{AppState, GlobalState};
 use crate::ui::dialog::CloseDialog;
+use gpui_kit::component::input::ShowCompletions;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct SavedBounds {
@@ -53,6 +54,7 @@ fn main() {
             KeyBinding::new("ctrl-,", GoSettings, Some("Shell")),
             KeyBinding::new("ctrl-shift-l", ToggleTheme, Some("Shell")),
             KeyBinding::new("escape", CloseDialog, Some("Dialog")),
+            KeyBinding::new("ctrl-space", ShowCompletions, Some("Input && mode == editor")),
         ]);
 
         let state = cx.new(|cx| AppState::new(storage.clone(), cx));
@@ -71,7 +73,8 @@ fn main() {
 
         state.update(cx, |state, cx| {
             state.check_whats_new(cx);
-            if state.prefs.auto_check_updates {
+            let demo = cfg!(debug_assertions) && std::env::args().any(|a| a == "--demo-update");
+            if state.prefs.auto_check_updates && !demo {
                 cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(Duration::from_secs(4)).await;
                     loop {
@@ -84,6 +87,11 @@ fn main() {
                 .detach();
             }
         });
+
+        #[cfg(debug_assertions)]
+        if std::env::args().any(|a| a == "--demo-update") {
+            state.update(cx, |state, cx| state.demo_update(cx));
+        }
 
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
@@ -157,5 +165,5 @@ pub fn open_window(page: PageKind, is_main: bool, cx: &mut App) {
         }
         cx.new(|cx| Shell::new(page, is_main, window, cx))
     })
-    .detach();
+    .detach_and_log_err(cx);
 }

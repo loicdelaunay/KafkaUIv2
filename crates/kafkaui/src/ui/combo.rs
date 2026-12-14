@@ -52,7 +52,7 @@ pub struct Combo {
     label_bg: Option<Hsla>,
     /// Offer the typed text as first entry when it matches no item.
     offer_custom: bool,
-    field_width: Pixels,
+    field_bounds: Bounds<Pixels>,
     suppress_change: bool,
     _subscriptions: Vec<Subscription>,
 }
@@ -114,7 +114,7 @@ impl Combo {
             leading: None,
             label_bg: None,
             offer_custom: false,
-            field_width: px(320.),
+            field_bounds: Bounds::default(),
             suppress_change: false,
             _subscriptions: vec![subscription],
         }
@@ -277,7 +277,8 @@ impl Render for Combo {
         let entity = cx.entity();
         let custom = self.custom_entry(cx);
         let highlighted = self.highlighted;
-        let width = self.field_width;
+        let bounds = self.field_bounds;
+        let width = if bounds.size.width > px(0.) { bounds.size.width } else { px(320.) };
         let mut field = TextField::new(&self.input).label(self.label.clone()).trailing(icon(
             if open { IconName::ChevronUp } else { IconName::ChevronDown },
             18.,
@@ -301,7 +302,7 @@ impl Render for Combo {
                         {
                             let entity = entity.clone();
                             move |bounds, _, cx| {
-                                entity.update(cx, |this, _| this.field_width = bounds.size.width);
+                                entity.update(cx, |this, _| this.field_bounds = bounds);
                             }
                         },
                         |_, _, _, _| {},
@@ -317,7 +318,7 @@ impl Render for Combo {
                 let custom = custom.clone();
                 el.child(
                     deferred(
-                        anchored().snap_to_window_with_margin(px(8.)).child(
+                        anchored().position(bounds.bottom_left()).snap_to_window_with_margin(px(8.)).child(
                             div()
                                 .occlude()
                                 .mt(px(4.))
@@ -353,6 +354,7 @@ impl Render for Combo {
                                                     let pick = value.clone();
                                                     div()
                                                         .id(("combo-row", row))
+                                                        .w_full()
                                                         .h(px(ROW_HEIGHT))
                                                         .px(px(12.))
                                                         .flex()

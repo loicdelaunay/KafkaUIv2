@@ -593,7 +593,6 @@ impl MessageView {
                         .child(
                             div()
                                 .w(px(72.))
-                                .h(px(32.))
                                 .px(px(8.))
                                 .flex()
                                 .items_center()
@@ -859,6 +858,7 @@ impl MessageView {
                         let click_row = row.clone();
                         div()
                             .id(("row", index))
+                            .w_full()
                             .flex()
                             .items_center()
                             .h(px(ROW_HEIGHT))

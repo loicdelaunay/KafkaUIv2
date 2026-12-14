@@ -20,6 +20,12 @@ Client Kafka de bureau en Rust : GPUI Kit (`gpui-kit` 1.x, GPUI 0.3) + Material 
 - `cargo fmt --all` et `cargo clippy --workspace -- -D warnings` doivent passer (vérifiés en CI).
 - `cargo build --release -p kafkaui` → `target/release/kafkaui.exe` autonome (CRT statique via `.cargo/config.toml`).
 - Icône/logo : `python tools/gen_icons.py`.
+- Démo : `cargo run -p kafkaui-core --example seed -- localhost:9092 --live` (données), `--demo-update` (debug :
+  affiche la carte de mise à jour avec une fausse release), schémas d'exemple dans `examples/proto`.
+- Kafka local sous Windows : supprimer un topic peut arrêter le broker (bug Windows de Kafka, AccessDenied au
+  renommage) ; ce n'est pas un défaut de l'app — la suppression est couverte par la CI Linux.
+- Tests UI : les clics GPUI ne sont pas exposés à l'accessibilité ; un clic « téléporté » sans mouvement de souris
+  préalable peut être ignoré (survol pas encore enregistré).
 
 ## Structure
 

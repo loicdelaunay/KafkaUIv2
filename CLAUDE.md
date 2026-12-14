@@ -8,7 +8,8 @@ Client Kafka de bureau en Rust : GPUI Kit (`gpui-kit` 1.x, GPUI 0.3) + Material 
 - On travaille et on pousse sur **`develop`** par défaut (« push » = push sur develop).
 - « **push sur main** » = publier une release :
   1. choisir la nouvelle version (semver) et la mettre dans `[workspace.package] version` de `Cargo.toml` ;
-  2. ajouter la section `## [X.Y.Z]` en tête de `CHANGELOG.md` (c'est le changelog affiché par l'auto-updater) ;
+  2. renommer `## [Unreleased]` en `## [X.Y.Z] - date` en tête de `CHANGELOG.md` (c'est le changelog affiché par
+     l'auto-updater) ; noter chaque changement visible dans `[Unreleased]` au fil de l'eau ;
   3. commit sur `develop`, push `develop`, puis fast-forward de `main` sur `develop` et push `main`.
   Le workflow `.github/workflows/release.yml` construit l'exe et crée la release `vX.Y.Z`. Si le tag existe déjà,
   rien n'est publié : il faut incrémenter la version.

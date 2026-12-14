@@ -73,6 +73,42 @@ pub enum UpdateState {
 
 pub type SnackAction = Rc<dyn Fn(&mut Window, &mut App)>;
 
+/// Release notes kept across the restart of an update.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingWhatsNew {
+    tag: String,
+    name: String,
+    notes: String,
+    html_url: String,
+    published_at: Option<String>,
+}
+
+impl From<&ReleaseInfo> for PendingWhatsNew {
+    fn from(release: &ReleaseInfo) -> Self {
+        Self {
+            tag: release.tag.clone(),
+            name: release.name.clone(),
+            notes: release.notes.clone(),
+            html_url: release.html_url.clone(),
+            published_at: release.published_at.clone(),
+        }
+    }
+}
+
+impl PendingWhatsNew {
+    fn into_release(self) -> Option<ReleaseInfo> {
+        Some(ReleaseInfo {
+            version: updater::parse_version(&self.tag)?,
+            tag: self.tag,
+            name: self.name,
+            notes: self.notes,
+            html_url: self.html_url,
+            published_at: self.published_at,
+            asset: None,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct Snack {
     pub id: u64,
@@ -425,7 +461,7 @@ impl AppState {
         };
         self.update = UpdateState::Downloading(release.clone(), 0.);
         // Keep the changelog to show it after the restart.
-        self.storage.set("pending_whats_new", &release.tag);
+        self.storage.set("pending_whats_new", &PendingWhatsNew::from(&release));
         cx.notify();
         let (progress_tx, progress_rx) = async_channel::unbounded::<f32>();
         cx.spawn(async move |this, cx| {
@@ -498,19 +534,49 @@ impl AppState {
         let changed = self.prefs.last_seen_version != current;
         self.prefs.last_seen_version = current.clone();
         self.save_prefs();
-        let pending = self.storage.get::<String>("pending_whats_new");
+        let raw = self.storage.get_raw("pending_whats_new");
         self.storage.remove("pending_whats_new");
-        if first_run && pending.is_none() || !changed && pending.is_none() {
+        let tag = format!("v{current}");
+        // Notes saved by the previous version right before installing: no network needed.
+        let saved = raw
+            .as_deref()
+            .and_then(|r| serde_json::from_str::<PendingWhatsNew>(r).ok())
+            .and_then(PendingWhatsNew::into_release)
+            .filter(|r| r.tag == tag);
+        if let Some(release) = saved {
+            log::info!("showing what's new for {tag} (saved notes)");
+            self.whats_new = Some(release);
+            cx.notify();
             return;
         }
-        let tag = format!("v{current}");
+        if first_run && raw.is_none() || !changed && raw.is_none() {
+            return;
+        }
+        self.fetch_whats_new(tag, 0, cx);
+    }
+
+    /// Loads the notes of `tag` from GitHub, retrying a few times (the network
+    /// may not be ready right after a restart).
+    fn fetch_whats_new(&mut self, tag: String, attempt: u32, cx: &mut Context<Self>) {
+        let request = tag.clone();
         spawn_blocking(
             cx,
-            move || updater::fetch_release(&tag),
-            |this, result, cx| {
-                if let Ok(release) = result {
+            move || updater::fetch_release(&request),
+            move |this, result, cx| match result {
+                Ok(release) => {
+                    log::info!("showing what's new for {}", release.tag);
                     this.whats_new = Some(release);
                     cx.notify();
+                }
+                Err(error) => {
+                    log::warn!("cannot load the release notes of {tag} (attempt {}): {error}", attempt + 1);
+                    if attempt < 4 {
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor().timer(Duration::from_secs(5 * (attempt as u64 + 1))).await;
+                            let _ = this.update(cx, |this, cx| this.fetch_whats_new(tag, attempt + 1, cx));
+                        })
+                        .detach();
+                    }
                 }
             },
         );

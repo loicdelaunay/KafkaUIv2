@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/kafkaui-core", "crates/kafkaui"]
+default-members = ["crates/kafkaui"]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/loicdelaunay/KafkaUIv2"
+authors = ["Loïc D"]
+
+[workspace.lints.clippy]
+too_many_arguments = "allow"
+type_complexity = "allow"
+
+[workspace.dependencies]
+kafkaui-core = { path = "crates/kafkaui-core" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 16
+strip = true
+debug = false
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

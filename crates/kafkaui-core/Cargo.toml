@@ -1,0 +1,33 @@
+[package]
+name = "kafkaui-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KafkaUI core: native Kafka client, storage, MCP server and updater"
+
+[lints]
+workspace = true
+
+[dependencies]
+kafka-protocol = "0.18"
+bytes = "1"
+indexmap = "2"
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+base64 = "0.22"
+regex = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+rand = "0.9"
+parking_lot = "0.12"
+async-channel = "2"
+log = { version = "0.4", features = ["std"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+tiny_http = "0.12"
+ureq = { version = "3", features = ["json"] }
+semver = "1"
+self-replace = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tempfile = "3"

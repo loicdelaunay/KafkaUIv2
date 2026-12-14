@@ -1,0 +1,8 @@
+/target
+/dist
+*.db
+*.db-wal
+*.db-shm
+kafkaui.log
+kafkaui.update.exe
+.kafkaui-write-test

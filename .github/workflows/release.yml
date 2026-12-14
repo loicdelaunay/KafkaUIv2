@@ -1,0 +1,84 @@
+name: Release
+
+# Un push sur main publie une release GitHub (tag vX.Y.Z = version du Cargo.toml)
+# avec l'exe Windows autonome. L'auto-updater de l'application s'appuie dessus.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build & publication
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Version
+        id: version
+        shell: bash
+        run: |
+          VERSION=$(grep -m1 '^version = ' Cargo.toml | cut -d '"' -f2)
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if git rev-parse "v$VERSION" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "::warning::Le tag v$VERSION existe déjà : incrémentez la version dans Cargo.toml pour publier une release."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Toolchain Rust (rust-toolchain.toml)
+        if: steps.version.outputs.exists == 'false'
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        if: steps.version.outputs.exists == 'false'
+        with:
+          key: release
+
+      - name: Tests unitaires
+        if: steps.version.outputs.exists == 'false'
+        run: cargo test -p kafkaui-core --lib
+
+      - name: Build release
+        if: steps.version.outputs.exists == 'false'
+        run: cargo build --release -p kafkaui
+
+      - name: Paquet
+        if: steps.version.outputs.exists == 'false'
+        shell: bash
+        run: |
+          VERSION=${{ steps.version.outputs.version }}
+          mkdir -p dist
+          cp target/release/kafkaui.exe "dist/KafkaUI-v$VERSION-windows-x64.exe"
+          (cd dist && sha256sum *.exe > SHA256SUMS.txt)
+          ls -la dist
+
+      - name: Notes de version
+        if: steps.version.outputs.exists == 'false'
+        shell: bash
+        run: python tools/release_notes.py "${{ steps.version.outputs.version }}" > notes.md && cat notes.md
+
+      - name: Publication de la release
+        if: steps.version.outputs.exists == 'false'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERSION=${{ steps.version.outputs.version }}
+          gh release create "v$VERSION" dist/* \
+            --title "KafkaUI v$VERSION" \
+            --notes-file notes.md \
+            --target "$GITHUB_SHA"

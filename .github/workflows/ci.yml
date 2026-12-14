@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [develop]
+  pull_request:
+    branches: [develop, main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  core:
+    name: Core — tests unitaires + intégration Kafka 4.1
+    runs-on: ubuntu-latest
+    services:
+      kafka:
+        image: apache/kafka:4.1.0
+        ports:
+          - 9092:9092
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain Rust (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: core
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Attente du broker Kafka
+        run: |
+          for i in $(seq 1 60); do
+            if (echo > /dev/tcp/localhost/9092) 2>/dev/null; then echo "Kafka prêt"; exit 0; fi
+            sleep 2
+          done
+          echo "Kafka indisponible" && exit 1
+      - name: Tests
+        env:
+          KAFKA_BOOTSTRAP: localhost:9092
+        run: cargo test -p kafkaui-core -- --nocapture
+
+  windows:
+    name: Build Windows (exe autonome)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain Rust (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows
+      - name: Clippy
+        run: cargo clippy --workspace -- -D warnings
+      - name: Build release
+        run: cargo build --release -p kafkaui
+      - name: Vérifie l'absence de dépendance au runtime MSVC
+        shell: pwsh
+        run: |
+          $dumpbin = Get-ChildItem "C:\Program Files\Microsoft Visual Studio\*\*\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          $deps = & $dumpbin.FullName /dependents target\release\kafkaui.exe
+          $deps
+          if ($deps -match "vcruntime|msvcp") { throw "kafkaui.exe dépend du runtime MSVC" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kafkaui-develop-${{ github.sha }}
+          path: target/release/kafkaui.exe
+          retention-days: 14

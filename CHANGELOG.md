@@ -6,6 +6,8 @@ La section de chaque version sert de notes de release (et de changelog affiché 
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-14
+
 ### Corrections
 - La carte « Quoi de neuf » s'affiche de façon fiable après une mise à jour : les notes de version sont
   mémorisées avant l'installation (plus besoin du réseau au redémarrage), avec nouvelles tentatives sinon.

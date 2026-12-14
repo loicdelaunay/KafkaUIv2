@@ -248,6 +248,20 @@ mod tests {
         assert_eq!(asset.sha256.as_deref(), Some("abcd"));
     }
 
+    /// Network test against the real GitHub release:
+    /// `cargo test -p kafkaui-core downloads_latest_release -- --ignored`
+    #[test]
+    #[ignore]
+    fn downloads_latest_release() {
+        let latest = fetch_latest().unwrap().expect("a published release");
+        let asset = latest.asset.clone().expect("a Windows exe asset");
+        assert!(asset.sha256.is_some(), "GitHub should expose the asset digest");
+        let path = download(&asset, |_, _| {}).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), asset.size);
+        std::fs::remove_file(path).unwrap();
+        println!("v{} OK ({} octets, sha256 vérifié)", latest.version, asset.size);
+    }
+
     #[test]
     fn drafts_and_prereleases_are_ignored() {
         let release = |draft, prerelease| GhRelease {

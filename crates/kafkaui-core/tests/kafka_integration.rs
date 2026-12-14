@@ -87,17 +87,17 @@ fn end_to_end() {
     assert_eq!(b.offset, a.offset + 1);
 
     // Latest messages: at most `count` per partition.
-    let (messages, unknown) = client.latest_messages(&[topic.clone()], 100).unwrap();
+    let (messages, unknown) = client.latest_messages(std::slice::from_ref(&topic), 100).unwrap();
     assert!(unknown.is_empty());
     assert_eq!(messages.len(), 32);
     assert!(messages.windows(2).all(|w| w[0].timestamp <= w[1].timestamp));
     let first = messages.iter().find(|m| m.value.as_deref() == Some(r#"{"index":0,"kind":"even"}"#)).unwrap();
     assert_eq!(first.headers, vec![("source".to_string(), "it".to_string())]);
-    let (few, _) = client.latest_messages(&[topic.clone()], 2).unwrap();
+    let (few, _) = client.latest_messages(std::slice::from_ref(&topic), 2).unwrap();
     assert!(few.len() <= 6);
 
     // Stats and overview.
-    let stats = client.topic_stats(&[topic.clone()]).unwrap();
+    let stats = client.topic_stats(std::slice::from_ref(&topic)).unwrap();
     assert_eq!(stats[&topic].messages, 32);
     let overview = client.topic_overview(&topic).unwrap();
     assert_eq!(overview.total_messages(), 32);
@@ -152,7 +152,7 @@ fn end_to_end() {
 
     // Clear then delete.
     client.clear_topic(&topic).unwrap();
-    let (after, _) = client.latest_messages(&[topic.clone()], 100).unwrap();
+    let (after, _) = client.latest_messages(std::slice::from_ref(&topic), 100).unwrap();
     assert!(after.is_empty());
     client.delete_topic(&topic).unwrap();
 

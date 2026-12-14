@@ -21,6 +21,7 @@ const DEFAULT_PARTITION_MAX_BYTES: i32 = 1024 * 1024;
 const MAX_PARTITION_MAX_BYTES: i32 = 64 * 1024 * 1024;
 const REQUEST_MAX_BYTES: i32 = 64 * 1024 * 1024;
 const RANGE_DEADLINE: Duration = Duration::from_secs(60);
+const MAX_RANGE_ERRORS: u32 = 6;
 
 #[derive(Debug, Clone)]
 pub(crate) struct FetchRange {
@@ -188,6 +189,8 @@ impl KafkaClient {
         while !pending.is_empty() && Instant::now() < deadline {
             if refresh_needed {
                 refresh_needed = false;
+                // Give the cluster time to settle (leader election, topic creation).
+                std::thread::sleep(Duration::from_millis(150));
                 let topics: Vec<String> = {
                     let mut t: Vec<String> = pending.iter().map(|r| r.topic.to_string()).collect();
                     t.sort();
@@ -260,9 +263,9 @@ impl KafkaClient {
                         }
                         code => {
                             log::debug!("fetch {}[{}]: {}", data.topic, data.partition, kafka_error_message(code));
-                            range.errors += 1;
+                            range.errors += if super::client::is_retriable(code) { 1 } else { MAX_RANGE_ERRORS };
                             refresh_needed = true;
-                            if range.errors >= 3 {
+                            if range.errors >= MAX_RANGE_ERRORS {
                                 first_error = first_error.or(Some(Error::new(format!(
                                     "{}[{}] : {}",
                                     data.topic,
@@ -313,7 +316,7 @@ impl KafkaClient {
                 }
             }
 
-            pending.retain(|r| r.start < r.end && r.errors < 3);
+            pending.retain(|r| r.start < r.end && r.errors < MAX_RANGE_ERRORS);
             if !progressed && !refresh_needed {
                 // Nothing moved (empty responses): avoid spinning forever.
                 for range in &mut pending {

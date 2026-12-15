@@ -6,6 +6,8 @@ La section de chaque version sert de notes de release (et de changelog affiché 
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-15
+
 ### Nouveautés
 - **Onglet Schémas** (`Ctrl+7`) : le dossier des fichiers `.proto` et le format des clés JSON se choisissent
   désormais à un seul endroit et servent à toutes les pages. L'onglet liste les messages (recherche), détaille

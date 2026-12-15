@@ -16,7 +16,7 @@ Client Kafka de bureau en Rust : GPUI Kit (`gpui-kit` 1.x, GPUI 0.3) + Material 
 
 ## Commandes
 
-- `cargo run -p kafkaui [-- --page topics|messages|search|producer|templates|settings]`
+- `cargo run -p kafkaui [-- --page topics|messages|search|producer|templates|schemas|settings]`
 - `cargo test -p kafkaui-core` (unitaires) ; intégration avec `KAFKA_BOOTSTRAP=localhost:9092`.
 - `cargo fmt --all` et `cargo clippy --workspace -- -D warnings` doivent passer (vérifiés en CI).
 - `cargo build --release -p kafkaui` → `target/release/kafkaui.exe` autonome (CRT statique via `.cargo/config.toml`).
@@ -35,7 +35,8 @@ Client Kafka de bureau en Rust : GPUI Kit (`gpui-kit` 1.x, GPUI 0.3) + Material 
   `format.rs`, `storage.rs` (SQLite à côté de l'exe), `mcp.rs`, `updater.rs` (releases GitHub).
 - `crates/kafkaui` : `theme.rs` (schéma M3 dynamique + projection sur le thème gpui-component), `ui/` (composants
   M3, champ texte, combo, table de messages, dialogues), `pages/`, `shell.rs` (rail, barre de titre, snackbars,
-  carte de mise à jour), `state.rs` (état global).
+  carte de mise à jour, pile de dialogues), `state.rs` (état global), `schemas.rs` (schémas `.proto` partagés :
+  `SchemaStore` global, dialogue de choix d'un message avec exemple, chip, autocomplétion des enums).
 
 ## Conventions
 

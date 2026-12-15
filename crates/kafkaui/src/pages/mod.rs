@@ -1,6 +1,7 @@
 pub mod all_messages;
 pub mod connect;
 pub mod producer;
+pub mod schemas;
 pub mod search;
 pub mod settings;
 pub mod templates;

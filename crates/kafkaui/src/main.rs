@@ -2,6 +2,7 @@
 
 mod assets;
 mod pages;
+mod schemas;
 mod shell;
 mod state;
 mod theme;
@@ -14,8 +15,10 @@ use gpui_kit::*;
 use kafkaui_core::storage::Storage;
 use serde::{Deserialize, Serialize};
 
+use crate::schemas::{GlobalSchemas, SchemaStore};
 use crate::shell::{
-    GoConnect, GoMessages, GoProducer, GoSearch, GoSettings, GoTemplates, GoTopics, PageKind, Shell, ToggleTheme,
+    GoConnect, GoMessages, GoProducer, GoSchemas, GoSearch, GoSettings, GoTemplates, GoTopics, PageKind, Shell,
+    ToggleTheme,
 };
 use crate::state::{AppState, GlobalState};
 use crate::ui::dialog::CloseDialog;
@@ -51,6 +54,7 @@ fn main() {
             KeyBinding::new("ctrl-4", GoSearch, Some("Shell")),
             KeyBinding::new("ctrl-5", GoProducer, Some("Shell")),
             KeyBinding::new("ctrl-6", GoTemplates, Some("Shell")),
+            KeyBinding::new("ctrl-7", GoSchemas, Some("Shell")),
             KeyBinding::new("ctrl-,", GoSettings, Some("Shell")),
             KeyBinding::new("ctrl-shift-l", ToggleTheme, Some("Shell")),
             KeyBinding::new("escape", CloseDialog, Some("Dialog")),
@@ -59,6 +63,8 @@ fn main() {
 
         let state = cx.new(|cx| AppState::new(storage.clone(), cx));
         cx.set_global(GlobalState(state.clone()));
+        let schemas = cx.new(|cx| SchemaStore::new(storage.clone(), cx));
+        cx.set_global(GlobalSchemas(schemas));
         let appearance = cx.window_appearance();
         state.update(cx, |state, cx| state.apply_theme(appearance, cx));
 
@@ -113,6 +119,7 @@ fn cli_page() -> Option<PageKind> {
         "search" | "recherche" => PageKind::Search,
         "producer" => PageKind::Producer,
         "templates" => PageKind::Templates,
+        "schemas" | "schémas" => PageKind::Schemas,
         "settings" | "reglages" => PageKind::Settings,
         _ => return None,
     })

@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
@@ -8,10 +10,12 @@ use gpui_kit::*;
 use kafkaui_core::OutgoingMessage;
 use kafkaui_core::format::{format_number, format_time, truncate_single_line, validate_json};
 use kafkaui_core::jsonpath;
+use kafkaui_core::proto::{EnumFieldHint, short_name};
 use kafkaui_core::storage::{ShortcutTemplate, TopicWatch, new_id};
 use serde::{Deserialize, Serialize};
 
 use super::{header, not_connected};
+use crate::schemas::{SchemaPicker, SchemaStore, enum_completion, schema_chip};
 use crate::shell::{PageKind, Shell};
 use crate::state::{AppState, spawn_blocking};
 use crate::theme::{M3, M3Ext};
@@ -475,6 +479,13 @@ impl TemplatesPage {
                                     .on_click(cx.listener(move |this, _, _, cx| this.send(send.clone(), cx))),
                             )
                             .when(!valid, |el| el.child(pill("texte", m.warning_container, m.on_warning_container)))
+                            .when(!template.schema.is_empty(), |el| {
+                                el.child(pill(
+                                    short_name(&template.schema).to_string(),
+                                    m.secondary_container,
+                                    m.on_secondary_container,
+                                ))
+                            })
                             .child(div().flex_1())
                             .when_some(template.last_sent, |el, at| {
                                 el.child(
@@ -724,6 +735,9 @@ struct TemplateDialog {
     topic: Entity<Combo>,
     key: Entity<InputState>,
     payload: Entity<EditorState>,
+    /// `.proto` message of the payload (enum completion).
+    schema: Option<String>,
+    hints: Rc<RefCell<Vec<EnumFieldHint>>>,
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -746,21 +760,28 @@ impl TemplateDialog {
         });
         let items = AppState::global(cx).read(cx).topic_names().into_iter().map(ComboItem::new).collect();
         topic.update(cx, |combo, cx| combo.set_items(items, cx));
+        let mut hints = Rc::default();
         let payload = cx.new(|cx| {
-            EditorState::new(window, cx)
+            let mut state = EditorState::new(window, cx)
                 .language("json")
                 .line_number(true)
                 .placeholder("{ \"device\": \"sensor-1\", \"state\": \"on\" }")
-                .default_value(t.payload.clone())
+                .default_value(t.payload.clone());
+            hints = enum_completion(&mut state);
+            state
         });
-        let subscriptions = vec![cx.subscribe(&payload, |_, _, event: &InputEvent, cx| {
-            if matches!(event, InputEvent::Change) {
-                cx.notify();
-            }
-        })];
+        let store = SchemaStore::global(cx);
+        let subscriptions = vec![
+            cx.subscribe(&payload, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
+            cx.observe(&store, |this: &mut Self, _, cx| this.refresh_hints(cx)),
+        ];
         let name = input_state("ex : Température haute", t.name.clone(), window, cx);
         name.update(cx, |input, cx| input.focus(window, cx));
-        Self {
+        let mut dialog = Self {
             shell,
             page,
             id: template.as_ref().map(|t| t.id.clone()),
@@ -769,9 +790,44 @@ impl TemplateDialog {
             topic,
             key: input_state("(facultative)", t.key.clone(), window, cx),
             payload,
+            schema: Some(t.schema.clone()).filter(|s| !s.is_empty()),
+            hints,
             error: None,
             _subscriptions: subscriptions,
-        }
+        };
+        dialog.refresh_hints(cx);
+        dialog
+    }
+
+    fn refresh_hints(&mut self, cx: &mut Context<Self>) {
+        let store = SchemaStore::global(cx).read(cx);
+        *self.hints.borrow_mut() = self.schema.as_deref().map(|name| store.enum_hints(name)).unwrap_or_default();
+        cx.notify();
+    }
+
+    fn pick_schema(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = cx.entity().downgrade();
+        SchemaPicker::open(
+            self.shell.clone(),
+            "Message du raccourci",
+            "Précharger",
+            self.schema.clone(),
+            move |name, window, cx| {
+                let _ = dialog.update(cx, |dialog, cx| dialog.apply_schema(name, window, cx));
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Replaces the payload with the JSON example of the message.
+    fn apply_schema(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(template) = SchemaStore::global(cx).read(cx).template(&name) else {
+            return;
+        };
+        self.schema = Some(name);
+        self.payload.update(cx, |editor, cx| editor.set_value(template, window, cx));
+        self.refresh_hints(cx);
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
@@ -789,6 +845,7 @@ impl TemplateDialog {
             key: self.key.read(cx).value().trim().to_string(),
             payload: self.payload.read(cx).value().to_string(),
             last_sent: self.last_sent,
+            schema: self.schema.clone().unwrap_or_default(),
         };
         let _ = self.page.update(cx, |page, cx| page.upsert_template(template, cx));
         let _ = self.shell.update(cx, |shell, cx| shell.close_dialog(cx));
@@ -819,6 +876,22 @@ impl Render for TemplateDialog {
                         .gap(px(12.))
                         .child(div().flex_1().child(self.topic.clone()))
                         .child(div().w(px(200.)).child(TextField::new(&self.key).label("Clé").label_bg(bg))),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().label_large().text_color(m.on_surface_variant).child("Message"))
+                        .child(schema_chip(
+                            "template-schema",
+                            self.schema.as_deref(),
+                            cx.listener(|this, _, window, cx| this.pick_schema(window, cx)),
+                            cx.listener(|this, _, _, cx| {
+                                this.schema = None;
+                                this.refresh_hints(cx);
+                            }),
+                        )),
                 )
                 .child(
                     div()
@@ -862,11 +935,14 @@ struct WatchDialog {
     title: Entity<InputState>,
     topic: Entity<Combo>,
     count: Entity<InputState>,
-    path: Entity<InputState>,
+    path: Entity<Combo>,
     unit: Entity<InputState>,
+    /// `.proto` message of the topic: suggests the JSON properties.
+    schema: Option<String>,
     preview: Option<(Tone, String)>,
     previewing: bool,
     error: Option<String>,
+    _subscriptions: Vec<Subscription>,
 }
 
 impl WatchDialog {
@@ -888,19 +964,64 @@ impl WatchDialog {
         topic.update(cx, |combo, cx| combo.set_items(items, cx));
         let title = input_state("ex : Température capteur 1", w.title.clone(), window, cx);
         title.update(cx, |input, cx| input.focus(window, cx));
-        Self {
+        let path = cx.new(|cx| {
+            Combo::new("Propriété JSON", "data.temperature", w.json_path.clone(), window, cx)
+                .leading(IconName::ListTree)
+                .label_bg(bg)
+        });
+        let store = SchemaStore::global(cx);
+        let mut dialog = Self {
             shell,
             page,
             id: watch.as_ref().map(|w| w.id.clone()),
             title,
             topic,
             count: input_state("10", w.count.to_string(), window, cx),
-            path: input_state("data.temperature", w.json_path.clone(), window, cx),
+            path,
             unit: input_state("°C", w.unit.clone(), window, cx),
+            schema: Some(w.schema.clone()).filter(|s| !s.is_empty()),
             preview: None,
             previewing: false,
             error: None,
-        }
+            _subscriptions: vec![cx.observe(&store, |this: &mut Self, _, cx| this.refresh_paths(cx))],
+        };
+        dialog.refresh_paths(cx);
+        dialog
+    }
+
+    /// Suggestions of the JSON property: every leaf of the message.
+    fn refresh_paths(&mut self, cx: &mut Context<Self>) {
+        let store = SchemaStore::global(cx).read(cx);
+        let items: Vec<ComboItem> = self
+            .schema
+            .as_deref()
+            .map(|name| store.field_paths(name))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|field| ComboItem::new(field.path).detail(field.type_label))
+            .collect();
+        self.path.update(cx, |combo, cx| combo.set_items(items, cx));
+        cx.notify();
+    }
+
+    fn pick_schema(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = cx.entity().downgrade();
+        SchemaPicker::open(
+            self.shell.clone(),
+            "Message du topic surveillé",
+            "Choisir",
+            self.schema.clone(),
+            move |name, window, cx| {
+                let _ = dialog.update(cx, |dialog, cx| {
+                    dialog.schema = Some(name);
+                    dialog.refresh_paths(cx);
+                    // Opens the property suggestions.
+                    dialog.path.update(cx, |combo, cx| combo.open_all(window, cx));
+                });
+            },
+            window,
+            cx,
+        );
     }
 
     fn preview(&mut self, cx: &mut Context<Self>) {
@@ -911,7 +1032,7 @@ impl WatchDialog {
         if topic.is_empty() {
             return;
         }
-        let path = self.path.read(cx).value().trim().to_string();
+        let path = self.path.read(cx).value(cx).trim().to_string();
         let unit = self.unit.read(cx).value().trim().to_string();
         self.previewing = true;
         self.preview = None;
@@ -962,8 +1083,9 @@ impl WatchDialog {
             title: if title.is_empty() { topic.clone() } else { title },
             topic,
             count: self.count.read(cx).value().trim().parse::<i64>().unwrap_or(10).clamp(1, 500),
-            json_path: self.path.read(cx).value().trim().to_string(),
+            json_path: self.path.read(cx).value(cx).trim().to_string(),
             unit: self.unit.read(cx).value().trim().to_string(),
+            schema: self.schema.clone().unwrap_or_default(),
         };
         let _ = self.page.update(cx, |page, cx| page.upsert_watch(watch, cx));
         let _ = self.shell.update(cx, |shell, cx| shell.close_dialog(cx));
@@ -975,6 +1097,7 @@ impl Render for WatchDialog {
         let m = *cx.m3();
         let bg = m.surface_container_high;
         let shell = self.shell.clone();
+        let path_count = self.path.read(cx).items_len();
         dialog_frame(
             &m,
             Some(IconName::Gauge),
@@ -992,14 +1115,30 @@ impl Render for WatchDialog {
                 .child(
                     div()
                         .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().label_large().text_color(m.on_surface_variant).child("Message du topic"))
+                        .child(schema_chip(
+                            "watch-schema",
+                            self.schema.as_deref(),
+                            cx.listener(|this, _, window, cx| this.pick_schema(window, cx)),
+                            cx.listener(|this, _, _, cx| {
+                                this.schema = None;
+                                this.refresh_paths(cx);
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex()
                         .gap(px(12.))
-                        .child(
-                            div().flex_1().child(
-                                TextField::new(&self.path).label("Propriété JSON").label_bg(bg).supporting(
-                                    "Chemin à points, index possibles (items[0].price). Vide : valeur brute.",
-                                ),
-                            ),
-                        )
+                        .child(div().flex_1().min_w_0().flex().flex_col().gap(px(4.)).child(self.path.clone()).child(
+                            div().px(px(16.)).body_small().text_color(m.on_surface_variant).child(if path_count > 0 {
+                                format!("{path_count} propriété(s) du schéma · index possibles (items[0].price)")
+                            } else {
+                                "Chemin à points, index possibles (items[0].price) · vide : valeur brute".to_string()
+                            }),
+                        ))
                         .child(div().w(px(120.)).child(TextField::new(&self.unit).label("Unité").label_bg(bg))),
                 )
                 .when_some(self.preview.clone(), |el, (tone, text)| el.child(banner(&m, tone, text)))

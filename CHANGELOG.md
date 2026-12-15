@@ -6,6 +6,17 @@ La section de chaque version sert de notes de release (et de changelog affiché 
 
 ## [Unreleased]
 
+### Nouveautés
+- **Onglet Schémas** (`Ctrl+7`) : le dossier des fichiers `.proto` et le format des clés JSON se choisissent
+  désormais à un seul endroit et servent à toutes les pages. L'onglet liste les messages (recherche), détaille
+  leurs champs (numéro, type, repeated/map/oneof, valeurs d'enum, navigation vers les messages imbriqués) et
+  affiche un exemple JSON à copier ou à envoyer directement avec le Producer.
+- **Producer** : le message à précharger est une chip à droite de « Message » ; un clic ouvre un dialogue de
+  choix avec l'exemple JSON du message sélectionné (double-clic pour précharger directement).
+- **Templates** : les raccourcis peuvent être préchargés depuis un message `.proto` (avec autocomplétion des
+  enums dans l'éditeur, `Ctrl+Espace`) et les surveillances proposent les propriétés JSON du message du topic
+  (chemins complets avec leur type, ex. `lines[0].qty`).
+
 ## [1.0.1] - 2026-12-14
 
 ### Corrections

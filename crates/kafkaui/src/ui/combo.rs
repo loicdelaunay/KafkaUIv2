@@ -54,6 +54,8 @@ pub struct Combo {
     offer_custom: bool,
     field_bounds: Bounds<Pixels>,
     suppress_change: bool,
+    /// Lists every item whatever the text (until the user types).
+    show_all: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -76,6 +78,7 @@ impl Combo {
                     if this.suppress_change {
                         return;
                     }
+                    this.show_all = false;
                     this.refilter(cx);
                     this.open = true;
                     let value = this.value(cx);
@@ -93,6 +96,7 @@ impl Combo {
                         let _ = this.update_in(cx, |this, window, cx| {
                             if !this.input.read(cx).focus_handle(cx).is_focused(window) {
                                 this.open = false;
+                                this.show_all = false;
                                 cx.notify();
                             }
                         });
@@ -116,6 +120,7 @@ impl Combo {
             offer_custom: false,
             field_bounds: Bounds::default(),
             suppress_change: false,
+            show_all: false,
             _subscriptions: vec![subscription],
         }
     }
@@ -162,9 +167,19 @@ impl Combo {
         self.items.len()
     }
 
+    /// Focuses the field and opens the menu with every item, the current
+    /// value highlighted.
+    pub fn open_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+        self.show_all = true;
+        self.refilter(cx);
+        self.open = true;
+        cx.notify();
+    }
+
     fn refilter(&mut self, cx: &App) {
-        let query = self.value(cx).to_lowercase();
-        let query = query.trim();
+        let value = self.value(cx).to_lowercase();
+        let query = if self.show_all { "" } else { value.trim() };
         let mut starts = Vec::new();
         let mut contains = Vec::new();
         for (index, item) in self.items.iter().enumerate() {
@@ -183,6 +198,13 @@ impl Combo {
         starts.extend(contains);
         self.matches = starts;
         self.highlighted = 0;
+        if self.show_all
+            && let Some(position) =
+                self.matches.iter().position(|i| self.items[*i].value.to_lowercase() == value.trim())
+        {
+            self.highlighted = position + usize::from(self.custom_entry(cx).is_some());
+            self.scroll.scroll_to_item(self.highlighted, ScrollStrategy::Nearest);
+        }
     }
 
     fn custom_entry(&self, cx: &App) -> Option<SharedString> {

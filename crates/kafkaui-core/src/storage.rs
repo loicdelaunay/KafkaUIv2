@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::error::Result;
 
-const SCHEMA_VERSION: i32 = 1;
+const SCHEMA_VERSION: i32 = 2;
 
 /// Thread safe handle on the database.
 #[derive(Clone)]
@@ -35,6 +35,9 @@ pub struct ShortcutTemplate {
     pub key: String,
     pub payload: String,
     pub last_sent: Option<i64>,
+    /// Full name of the `.proto` message of the payload (empty: none).
+    #[serde(default)]
+    pub schema: String,
 }
 
 /// Dashboard card: reads the `count` latest messages of a topic and shows a
@@ -47,6 +50,9 @@ pub struct TopicWatch {
     pub count: i64,
     pub json_path: String,
     pub unit: String,
+    /// Full name of the `.proto` message of the topic (empty: none).
+    #[serde(default)]
+    pub schema: String,
 }
 
 impl Default for TopicWatch {
@@ -58,6 +64,7 @@ impl Default for TopicWatch {
             count: 10,
             json_path: String::new(),
             unit: String::new(),
+            schema: String::new(),
         }
     }
 }
@@ -69,6 +76,19 @@ pub struct ProducedMessage {
     pub topic: String,
     pub key: String,
     pub value: String,
+}
+
+/// Adds a column unless the table already has it.
+fn add_column(conn: &Connection, table: &str, column: &str, definition: &str) -> Result<()> {
+    let exists = conn
+        .prepare(&format!("PRAGMA table_info({table})"))?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .flatten()
+        .any(|name| name.eq_ignore_ascii_case(column));
+    if !exists {
+        conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition};"))?;
+    }
+    Ok(())
 }
 
 /// New random identifier (hex).
@@ -131,6 +151,11 @@ impl Storage {
                     value TEXT NOT NULL
                  );",
             )?;
+        }
+        if version < 2 {
+            // .proto message attached to shortcuts and watches.
+            add_column(&conn, "templates", "schema", "TEXT NOT NULL DEFAULT ''")?;
+            add_column(&conn, "watches", "schema", "TEXT NOT NULL DEFAULT ''")?;
         }
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
         Ok(Self { conn: Arc::new(Mutex::new(conn)) })
@@ -226,8 +251,8 @@ impl Storage {
 
     pub fn templates(&self) -> Vec<ShortcutTemplate> {
         let conn = self.conn.lock();
-        let Ok(mut statement) =
-            conn.prepare("SELECT id, name, topic, key, payload, last_sent FROM templates ORDER BY position, rowid")
+        let Ok(mut statement) = conn
+            .prepare("SELECT id, name, topic, key, payload, last_sent, schema FROM templates ORDER BY position, rowid")
         else {
             return Vec::new();
         };
@@ -240,6 +265,7 @@ impl Storage {
                     key: row.get(3)?,
                     payload: row.get(4)?,
                     last_sent: row.get(5)?,
+                    schema: row.get(6)?,
                 })
             })
             .map(|rows| rows.flatten().collect())
@@ -253,9 +279,9 @@ impl Storage {
         tx.execute("DELETE FROM templates", [])?;
         for (position, t) in templates.iter().enumerate() {
             tx.execute(
-                "INSERT INTO templates (id, position, name, topic, key, payload, last_sent)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![t.id, position as i64, t.name, t.topic, t.key, t.payload, t.last_sent],
+                "INSERT INTO templates (id, position, name, topic, key, payload, last_sent, schema)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![t.id, position as i64, t.name, t.topic, t.key, t.payload, t.last_sent, t.schema],
             )?;
         }
         tx.commit()?;
@@ -266,8 +292,8 @@ impl Storage {
 
     pub fn watches(&self) -> Vec<TopicWatch> {
         let conn = self.conn.lock();
-        let Ok(mut statement) =
-            conn.prepare("SELECT id, title, topic, count, json_path, unit FROM watches ORDER BY position, rowid")
+        let Ok(mut statement) = conn
+            .prepare("SELECT id, title, topic, count, json_path, unit, schema FROM watches ORDER BY position, rowid")
         else {
             return Vec::new();
         };
@@ -280,6 +306,7 @@ impl Storage {
                     count: row.get(3)?,
                     json_path: row.get(4)?,
                     unit: row.get(5)?,
+                    schema: row.get(6)?,
                 })
             })
             .map(|rows| rows.flatten().collect())
@@ -292,9 +319,9 @@ impl Storage {
         tx.execute("DELETE FROM watches", [])?;
         for (position, w) in watches.iter().enumerate() {
             tx.execute(
-                "INSERT INTO watches (id, position, title, topic, count, json_path, unit)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![w.id, position as i64, w.title, w.topic, w.count, w.json_path, w.unit],
+                "INSERT INTO watches (id, position, title, topic, count, json_path, unit, schema)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![w.id, position as i64, w.title, w.topic, w.count, w.json_path, w.unit, w.schema],
             )?;
         }
         tx.commit()?;
@@ -381,7 +408,13 @@ mod tests {
         let storage = Storage::open_in_memory().unwrap();
         let templates = vec![
             ShortcutTemplate { id: new_id(), name: "B".into(), topic: "t".into(), ..Default::default() },
-            ShortcutTemplate { id: new_id(), name: "A".into(), topic: "t".into(), ..Default::default() },
+            ShortcutTemplate {
+                id: new_id(),
+                name: "A".into(),
+                topic: "t".into(),
+                schema: "demo.v1.Order".into(),
+                ..Default::default()
+            },
         ];
         storage.save_templates(&templates).unwrap();
         assert_eq!(storage.templates(), templates);
@@ -391,10 +424,42 @@ mod tests {
             topic: "sensors".into(),
             json_path: "data.t".into(),
             unit: "°C".into(),
+            schema: "demo.v1.Sensor".into(),
             ..Default::default()
         }];
         storage.save_watches(&watches).unwrap();
         assert_eq!(storage.watches(), watches);
+    }
+
+    #[test]
+    fn version_1_database_is_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("v1.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE templates (id TEXT PRIMARY KEY, position INTEGER NOT NULL, name TEXT NOT NULL,
+                    topic TEXT NOT NULL, key TEXT NOT NULL, payload TEXT NOT NULL, last_sent INTEGER);
+                 CREATE TABLE watches (id TEXT PRIMARY KEY, position INTEGER NOT NULL, title TEXT NOT NULL,
+                    topic TEXT NOT NULL, count INTEGER NOT NULL, json_path TEXT NOT NULL, unit TEXT NOT NULL);
+                 INSERT INTO templates VALUES ('t1', 0, 'Old', 'topic', '', '{}', NULL);
+                 INSERT INTO watches VALUES ('w1', 0, 'Old', 'topic', 5, 'a.b', '');
+                 PRAGMA user_version = 1;",
+            )
+            .unwrap();
+        }
+        let storage = Storage::open(&path).unwrap();
+        let templates = storage.templates();
+        assert_eq!(templates.len(), 1);
+        assert_eq!(templates[0].schema, "");
+        let mut watches = storage.watches();
+        assert_eq!(watches[0].json_path, "a.b");
+        watches[0].schema = "demo.Sensor".into();
+        storage.save_watches(&watches).unwrap();
+        assert_eq!(storage.watches()[0].schema, "demo.Sensor");
+        // Reopening does not migrate twice.
+        drop(storage);
+        assert_eq!(Storage::open(&path).unwrap().watches()[0].schema, "demo.Sensor");
     }
 
     #[test]

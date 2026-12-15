@@ -24,8 +24,9 @@
 | Topics | Liste triable et filtrable, stats (messages, partitions, réplication), topics internes, création, vidage, suppression |
 | Messages | Derniers N par topic ou tous topics, **live tail**, table virtualisée, colonnes redimensionnables, filtres par colonne, détail JSON coloré, export JSON |
 | Recherche | Texte ou regex, clé / valeur / en-têtes, partition, plage de dates, pagination vers les messages plus anciens |
-| Producer | Éditeur JSON (validation, formatage), clé, partition, en-têtes, répétition, historique, **templates depuis des `.proto`** avec autocomplétion des enums |
-| Templates | Raccourcis d'envoi en un clic, cartes de surveillance (valeur JSON, min/max/moyenne, sparkline) |
+| Producer | Éditeur JSON (validation, formatage), clé, partition, en-têtes, répétition, historique, **préchargement d'un message `.proto`** avec autocomplétion des enums |
+| Templates | Raccourcis d'envoi en un clic, cartes de surveillance (valeur JSON, min/max/moyenne, sparkline), propriétés suggérées depuis les `.proto` |
+| Schémas | Dossier de fichiers `.proto` partagé par toutes les pages, liste des messages, détail des champs, exemple JSON |
 | Réglages | Thème M3 (couleur source, clair/sombre/système), vidage de topics en masse, serveur MCP, mises à jour |
 | IA | Serveur **MCP** intégré (HTTP + jeton) pour VS Code, Claude, MCP Inspector |
 
@@ -43,7 +44,7 @@ changelog, et un clic installe la mise à jour puis redémarre l'application.
 
 | Raccourci | Action |
 |---|---|
-| `Ctrl+1` … `Ctrl+6` | Connexion, Topics, Messages, Recherche, Producer, Templates |
+| `Ctrl+1` … `Ctrl+7` | Connexion, Topics, Messages, Recherche, Producer, Templates, Schémas |
 | `Ctrl+,` | Réglages |
 | `Ctrl+Maj+L` | Basculer thème clair / sombre |
 | `Ctrl+Entrée` | Envoyer (Producer) |

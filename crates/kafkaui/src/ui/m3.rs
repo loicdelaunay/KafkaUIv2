@@ -68,7 +68,7 @@ pub fn icon(name: IconName, size: f32, color: Hsla) -> Icon {
     Icon::new(name).w(px(size)).h(px(size)).flex_none().text_color(color)
 }
 
-fn tooltip_fn(text: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+pub fn tooltip_fn(text: SharedString) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     move |window, cx| Tooltip::new(text.clone()).build(window, cx)
 }
 

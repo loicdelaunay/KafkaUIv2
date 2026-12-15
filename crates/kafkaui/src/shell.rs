@@ -12,15 +12,18 @@ use kafkaui_core::updater::ReleaseInfo;
 
 use crate::assets::LOGO_PATH;
 use crate::pages::{
-    all_messages::AllMessagesPage, connect::ConnectPage, producer::ProducerPage, search::SearchPage,
-    settings::SettingsPage, templates::TemplatesPage, topic::TopicPage, topics::TopicsPage,
+    all_messages::AllMessagesPage, connect::ConnectPage, producer::ProducerPage, schemas::SchemasPage,
+    search::SearchPage, settings::SettingsPage, templates::TemplatesPage, topic::TopicPage, topics::TopicsPage,
 };
 use crate::state::{AppState, ConnStatus, UpdateState};
 use crate::theme::{M3, M3Ext, ThemePreference, state_layer};
 use crate::ui::dialog::CloseDialog;
 use crate::ui::m3::{Btn, IconBtn, Tone, TypeScale, icon, linear_progress, live_dot};
 
-actions!(kafkaui, [GoConnect, GoTopics, GoMessages, GoSearch, GoProducer, GoTemplates, GoSettings, ToggleTheme]);
+actions!(
+    kafkaui,
+    [GoConnect, GoTopics, GoMessages, GoSearch, GoProducer, GoTemplates, GoSchemas, GoSettings, ToggleTheme]
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PageKind {
@@ -31,6 +34,7 @@ pub enum PageKind {
     Search,
     Producer,
     Templates,
+    Schemas,
     Settings,
 }
 
@@ -43,6 +47,7 @@ impl PageKind {
             Self::Search => "Recherche",
             Self::Producer => "Producer",
             Self::Templates => "Templates",
+            Self::Schemas => "Schémas",
             Self::Settings => "Réglages",
         }
     }
@@ -55,18 +60,20 @@ impl PageKind {
             Self::Search => IconName::TextSearch,
             Self::Producer => IconName::Send,
             Self::Templates => IconName::Zap,
+            Self::Schemas => IconName::FileCode,
             Self::Settings => IconName::Settings,
         }
     }
 }
 
-const RAIL: [PageKind; 6] = [
+const RAIL: [PageKind; 7] = [
     PageKind::Connect,
     PageKind::Topics,
     PageKind::Messages,
     PageKind::Search,
     PageKind::Producer,
     PageKind::Templates,
+    PageKind::Schemas,
 ];
 
 pub struct Shell {
@@ -79,8 +86,10 @@ pub struct Shell {
     search: Option<Entity<SearchPage>>,
     producer: Option<Entity<ProducerPage>>,
     templates: Option<Entity<TemplatesPage>>,
+    schemas: Option<Entity<SchemasPage>>,
     settings: Option<Entity<SettingsPage>>,
-    dialog: Option<AnyView>,
+    /// Open dialogs, the last one on top (a dialog can open another one).
+    dialogs: Vec<AnyView>,
     focus: FocusHandle,
     _subscriptions: Vec<Subscription>,
 }
@@ -106,8 +115,9 @@ impl Shell {
             search: None,
             producer: None,
             templates: None,
+            schemas: None,
             settings: None,
-            dialog: None,
+            dialogs: Vec::new(),
             focus: cx.focus_handle(),
             _subscriptions: subscriptions,
         };
@@ -139,6 +149,9 @@ impl Shell {
             }
             PageKind::Templates if self.templates.is_none() => {
                 self.templates = Some(cx.new(|cx| TemplatesPage::new(shell, window, cx)));
+            }
+            PageKind::Schemas if self.schemas.is_none() => {
+                self.schemas = Some(cx.new(|cx| SchemasPage::new(shell, window, cx)));
             }
             PageKind::Settings if self.settings.is_none() => {
                 self.settings = Some(cx.new(|cx| SettingsPage::new(shell, window, cx)));
@@ -187,14 +200,36 @@ impl Shell {
         cx.notify();
     }
 
-    pub fn open_dialog(&mut self, view: impl Into<AnyView>, cx: &mut Context<Self>) {
-        self.dialog = Some(view.into());
+    /// Opens the producer with the example of a `.proto` message.
+    pub fn produce_schema(&mut self, schema: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.ensure_page(PageKind::Producer, window, cx);
+        if let Some(producer) = self.producer.clone() {
+            producer.update(cx, |page, cx| page.apply_schema(schema, window, cx));
+        }
+        self.page = PageKind::Producer;
         cx.notify();
     }
 
-    pub fn close_dialog(&mut self, cx: &mut Context<Self>) {
-        self.dialog = None;
+    /// Opens a dialog on top of the open ones.
+    pub fn open_dialog(&mut self, view: impl Into<AnyView>, cx: &mut Context<Self>) {
+        self.dialogs.push(view.into());
         cx.notify();
+    }
+
+    /// Closes the top dialog.
+    pub fn close_dialog(&mut self, cx: &mut Context<Self>) {
+        self.dialogs.pop();
+        cx.notify();
+    }
+
+    pub fn close_all_dialogs(&mut self, cx: &mut Context<Self>) {
+        self.dialogs.clear();
+        cx.notify();
+    }
+
+    /// Number of open dialogs.
+    pub fn dialog_depth(&self) -> usize {
+        self.dialogs.len()
     }
 
     pub fn open_window(page: PageKind, cx: &mut App) {
@@ -339,6 +374,7 @@ impl Shell {
             PageKind::Search => self.search.clone().map(|p| p.into_any_element()),
             PageKind::Producer => self.producer.clone().map(|p| p.into_any_element()),
             PageKind::Templates => self.templates.clone().map(|p| p.into_any_element()),
+            PageKind::Schemas => self.schemas.clone().map(|p| p.into_any_element()),
             PageKind::Settings => self.settings.clone().map(|p| p.into_any_element()),
         }
         .unwrap_or_else(|| div().into_any_element())
@@ -630,7 +666,7 @@ pub fn toggle_theme(window: &mut Window, cx: &mut App) {
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let m = *cx.m3();
-        let dialog = self.dialog.clone();
+        let dialogs = self.dialogs.clone();
         let show_snacks = self.is_main || window.is_window_active();
         div()
             .id("shell")
@@ -642,6 +678,7 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &GoSearch, w, cx| this.navigate(PageKind::Search, w, cx)))
             .on_action(cx.listener(|this, _: &GoProducer, w, cx| this.navigate(PageKind::Producer, w, cx)))
             .on_action(cx.listener(|this, _: &GoTemplates, w, cx| this.navigate(PageKind::Templates, w, cx)))
+            .on_action(cx.listener(|this, _: &GoSchemas, w, cx| this.navigate(PageKind::Schemas, w, cx)))
             .on_action(cx.listener(|this, _: &GoSettings, w, cx| this.navigate(PageKind::Settings, w, cx)))
             .on_action(|_: &ToggleTheme, window, cx| toggle_theme(window, cx))
             .on_action(cx.listener(|this, _: &CloseDialog, _, cx| this.close_dialog(cx)))
@@ -665,25 +702,23 @@ impl Render for Shell {
                         .child(self.render_page()),
                 ),
             )
-            .when_some(dialog, |el, dialog| {
-                el.child(
-                    div()
-                        .id("dialog-scrim")
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .bg(m.scrim.opacity(0.4))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(dialog)
-                        .with_animation(
-                            "dialog-in",
-                            Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
-                            |el, delta| el.opacity(delta),
-                        ),
-                )
-            })
+            .children(dialogs.into_iter().enumerate().map(|(index, dialog)| {
+                div()
+                    .id(("dialog-scrim", index))
+                    .absolute()
+                    .inset_0()
+                    .occlude()
+                    .bg(m.scrim.opacity(if index == 0 { 0.4 } else { 0.25 }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(dialog)
+                    .with_animation(
+                        ("dialog-in", index),
+                        Animation::new(Duration::from_millis(160)).with_easing(ease_out_quint()),
+                        |el, delta| el.opacity(delta),
+                    )
+            }))
             .children(self.render_update_cards(&m, cx))
             .when(show_snacks, |el| el.child(self.render_snackbars(&m, cx)))
     }

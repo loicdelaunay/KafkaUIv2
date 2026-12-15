@@ -1,28 +1,24 @@
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::RopeExt as _;
-use gpui_kit::component::input::{CompletionProvider, Editor, EditorState, InputEvent, InputState, Rope};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use kafkaui_core::OutgoingMessage;
-use kafkaui_core::format::{json_value_context, pretty_json, truncate_single_line, validate_json};
-use kafkaui_core::proto::{self, EnumFieldHint, JsonKeyStyle, ProtoCatalog};
+use kafkaui_core::format::{pretty_json, truncate_single_line, validate_json};
+use kafkaui_core::proto::EnumFieldHint;
 use kafkaui_core::storage::ProducedMessage;
-use lsp_types::{
-    CompletionContext, CompletionItem, CompletionItemKind, CompletionResponse, CompletionTextEdit, TextEdit,
-};
 use serde::{Deserialize, Serialize};
 
 use super::{header, not_connected};
+use crate::schemas::{SchemaPicker, SchemaStore, enum_completion, schema_chip};
 use crate::shell::{PageKind, Shell};
 use crate::state::{AppState, spawn_blocking};
 use crate::theme::{M3, M3Ext, state_layer};
 use crate::ui::combo::{Combo, ComboEvent, ComboItem};
-use crate::ui::m3::{Btn, IconBtn, Segmented, Tone, TypeScale, banner, card, icon, linear_progress, pill, switch_row};
+use crate::ui::m3::{Btn, IconBtn, Tone, TypeScale, card, icon, pill, switch_row};
 use crate::ui::text_field::{TextField, input_state};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -35,63 +31,9 @@ struct ProducerState {
     headers: Vec<(String, String)>,
     repeat: bool,
     delay_ms: u64,
+    /// Full name of the `.proto` message preloaded in the editor.
     schema: String,
     validate: bool,
-}
-
-/// Enum value completion inside the JSON editor (driven by the .proto schema).
-struct EnumCompletion {
-    hints: Rc<RefCell<Vec<EnumFieldHint>>>,
-}
-
-impl CompletionProvider for EnumCompletion {
-    fn completions(
-        &self,
-        text: &Rope,
-        offset: usize,
-        trigger: CompletionContext,
-        _window: &mut Window,
-        _cx: &mut App,
-    ) -> Task<anyhow::Result<CompletionResponse>> {
-        let empty = || Task::ready(Ok(CompletionResponse::Array(Vec::new())));
-        let source = text.to_string();
-        log::debug!("enum completion requested at {offset} ({} hint(s))", self.hints.borrow().len());
-        let Some(context) = json_value_context(&source, offset) else {
-            return empty();
-        };
-        let hints = self.hints.borrow();
-        let Some(hint) = hints.iter().find(|h| h.path_string().eq_ignore_ascii_case(&context.path)) else {
-            log::debug!("no enum for path '{}'", context.path);
-            return empty();
-        };
-        let typed_end = offset.clamp(context.content_start, context.content_end);
-        // Ctrl+Space lists every value; typing filters by prefix.
-        let invoked = trigger.trigger_kind == lsp_types::CompletionTriggerKind::INVOKED;
-        let typed = if invoked { String::new() } else { source[context.content_start..typed_end].to_lowercase() };
-        let start = text.offset_to_position(context.content_start);
-        let end = text.offset_to_position(context.content_end);
-        let items = hint
-            .values
-            .iter()
-            .filter(|value| typed.is_empty() || value.to_lowercase().starts_with(&typed))
-            .take(200)
-            .map(|value| CompletionItem {
-                label: value.clone(),
-                kind: Some(CompletionItemKind::ENUM_MEMBER),
-                detail: Some(hint.short_enum_name().to_string()),
-                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
-                    range: lsp_types::Range { start, end },
-                    new_text: value.clone(),
-                })),
-                ..Default::default()
-            })
-            .collect();
-        Task::ready(Ok(CompletionResponse::Array(items)))
-    }
-
-    fn is_completion_trigger(&self, _offset: usize, new_text: &str, _cx: &mut App) -> bool {
-        !self.hints.borrow().is_empty() && new_text.chars().any(|c| c.is_alphanumeric() || c == '"' || c == '_')
-    }
 }
 
 pub struct ProducerPage {
@@ -110,15 +52,11 @@ pub struct ProducerPage {
     sending: bool,
     sent: u64,
     last_result: Option<String>,
-    // .proto schemas
-    proto_path: Entity<InputState>,
-    catalog: Option<Arc<ProtoCatalog>>,
-    schema: Entity<Combo>,
-    key_style: JsonKeyStyle,
-    schema_busy: bool,
-    schema_error: Option<String>,
+    /// `.proto` message preloaded in the editor (enum completion).
+    schema: Option<String>,
+    /// The saved schema still has to fill the (empty) editor once loaded.
+    preload_pending: bool,
     hints: Rc<RefCell<Vec<EnumFieldHint>>>,
-    pending_template: Option<String>,
     history: Vec<ProducedMessage>,
     save_generation: u64,
     restoring: bool,
@@ -131,9 +69,7 @@ impl ProducerPage {
         let storage = app.read(cx).storage.clone();
         let saved: ProducerState =
             storage.get("producer").unwrap_or(ProducerState { delay_ms: 1000, validate: true, ..Default::default() });
-        let key_style: JsonKeyStyle = storage.get("json_key_style").unwrap_or_default();
-        let proto_folder: String = storage.get("proto_path").unwrap_or_default();
-        let bg = cx.m3().surface_container_low;
+        let schemas = SchemaStore::global(cx);
 
         let topic = cx.new(|cx| {
             Combo::new("Topic", "nom-du-topic", saved.topic.clone(), window, cx)
@@ -141,12 +77,7 @@ impl ProducerPage {
                 .offer_custom(true)
                 .label_bg(cx.m3().surface)
         });
-        let schema = cx.new(|cx| {
-            Combo::new("Message à précharger", "Rechercher un message…", saved.schema.clone(), window, cx)
-                .leading(IconName::Braces)
-                .label_bg(bg)
-        });
-        let hints = Rc::new(RefCell::new(Vec::new()));
+        let mut hints = Rc::default();
         let editor = cx.new(|cx| {
             let mut state = EditorState::new(window, cx)
                 .language("json")
@@ -154,13 +85,12 @@ impl ProducerPage {
                 .soft_wrap(false)
                 .placeholder("Collez ou écrivez votre message JSON ici")
                 .default_value(saved.json.clone());
-            state.lsp_mut().completion_provider = Some(Rc::new(EnumCompletion { hints: hints.clone() }));
+            hints = enum_completion(&mut state);
             state
         });
         let key = input_state("(facultative)", saved.key.clone(), window, cx);
         let partition = input_state("auto", saved.partition.clone(), window, cx);
         let delay = input_state("1000", saved.delay_ms.max(100).to_string(), window, cx);
-        let proto_path = input_state(r"C:\chemin\vers\les\proto", proto_folder.clone(), window, cx);
         let headers = saved
             .headers
             .iter()
@@ -175,11 +105,7 @@ impl ProducerPage {
                 }
             }),
             cx.subscribe(&topic, |this: &mut Self, _, _: &ComboEvent, cx| this.schedule_save(cx)),
-            cx.subscribe_in(&schema, window, |this: &mut Self, _, event: &ComboEvent, window, cx| {
-                if let ComboEvent::Selected(name) = event {
-                    this.apply_schema(name.to_string(), window, cx);
-                }
-            }),
+            cx.observe_in(&schemas, window, |this: &mut Self, _, window, cx| this.schemas_changed(window, cx)),
             cx.observe(&app, |this: &mut Self, app, cx| {
                 let items = app.read(cx).topic_names().into_iter().map(ComboItem::new).collect();
                 this.topic.update(cx, |combo, cx| combo.set_items(items, cx));
@@ -212,27 +138,16 @@ impl ProducerPage {
             sending: false,
             sent: 0,
             last_result: None,
-            proto_path,
-            catalog: None,
-            schema,
-            key_style,
-            schema_busy: false,
-            schema_error: None,
+            schema: Some(saved.schema.clone()).filter(|s| !s.is_empty()),
+            preload_pending: !saved.schema.is_empty() && saved.json.trim().is_empty(),
             hints,
-            pending_template: None,
             history: storage.history(),
             save_generation: 0,
             restoring: true,
             _subscriptions: subscriptions,
         };
         page.revalidate(cx);
-        if !proto_folder.trim().is_empty() {
-            page.load_schemas(
-                false,
-                Some(saved.schema.clone()).filter(|s| !s.is_empty() && saved.json.trim().is_empty()),
-                cx,
-            );
-        }
+        page.schemas_changed(window, cx);
         page.restoring = false;
         page
     }
@@ -277,7 +192,7 @@ impl ProducerPage {
                 .collect(),
             repeat: self.repeat,
             delay_ms: self.delay_ms(cx),
-            schema: self.schema.read(cx).value(cx).to_string(),
+            schema: self.schema.clone().unwrap_or_default(),
             validate: self.validate,
         };
         AppState::global(cx).read(cx).storage.set("producer", &state);
@@ -466,126 +381,74 @@ impl ProducerPage {
 
     // -------------------------------------------------------------- schemas
 
-    fn load_schemas(&mut self, force: bool, then_apply: Option<String>, cx: &mut Context<Self>) {
-        let path = self.proto_path.read(cx).value().trim().to_string();
-        if path.is_empty() {
-            self.schema_error = Some("Saisissez d'abord le chemin du dossier contenant les fichiers .proto.".into());
-            cx.notify();
-            return;
-        }
-        self.schema_busy = true;
-        self.schema_error = None;
-        cx.notify();
-        let folder = path.clone();
-        spawn_blocking(
-            cx,
-            move || proto::load_folder(&folder, force),
-            move |this, result, cx| {
-                this.schema_busy = false;
-                match result {
-                    Ok(catalog) => {
-                        AppState::global(cx).read(cx).storage.set("proto_path", &path);
-                        let items: Vec<ComboItem> = catalog
-                            .message_names()
-                            .into_iter()
-                            .map(|name| {
-                                let source = catalog.sources.get(&name).cloned().unwrap_or_default();
-                                ComboItem::new(name).detail(source)
-                            })
-                            .collect();
-                        let count = items.len();
-                        this.schema.update(cx, |combo, cx| combo.set_items(items, cx));
-                        this.catalog = Some(catalog);
-                        if count == 0 {
-                            this.schema_error = Some("Aucun message trouvé dans les fichiers .proto chargés.".into());
-                        } else if then_apply.is_none() {
-                            AppState::global(cx).update(cx, |state, cx| {
-                                state.toast(format!("{count} schéma(s) chargé(s)"), Tone::Success, cx)
-                            });
-                        }
-                        if let Some(name) = then_apply {
-                            this.refresh_hints(&name);
-                            let template =
-                                this.catalog.as_ref().and_then(|c| c.json_template(&name, this.key_style).ok());
-                            if let Some(template) = template {
-                                this.pending_template = Some(template);
-                            }
-                        } else {
-                            let current = this.schema.read(cx).value(cx).to_string();
-                            this.refresh_hints(&current);
-                        }
-                    }
-                    Err(error) => this.schema_error = Some(error.to_string()),
-                }
-                cx.notify();
-            },
-        );
-    }
-
-    fn refresh_hints(&mut self, name: &str) {
-        let hints = self
-            .catalog
-            .as_ref()
-            .and_then(|catalog| catalog.enum_fields(name, self.key_style).ok())
-            .unwrap_or_default();
+    /// The shared schemas changed (loaded, reloaded, other key style).
+    fn schemas_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = SchemaStore::global(cx).read(cx);
+        let hints = self.schema.as_deref().map(|name| store.enum_hints(name)).unwrap_or_default();
         *self.hints.borrow_mut() = hints;
-    }
-
-    fn apply_schema(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(catalog) = self.catalog.clone() else {
-            return;
-        };
-        match catalog.json_template(&name, self.key_style) {
-            Ok(template) => {
-                self.refresh_hints(&name);
+        if self.preload_pending && !store.loading && store.catalog.is_some() {
+            self.preload_pending = false;
+            let template = self.schema.as_deref().and_then(|name| store.template(name));
+            if let Some(template) = template.filter(|_| self.json(cx).trim().is_empty()) {
                 self.editor.update(cx, |editor, cx| editor.set_value(template, window, cx));
                 self.revalidate(cx);
-                self.schedule_save(cx);
-                let enums = self.hints.borrow().len();
-                AppState::global(cx).update(cx, |state, cx| {
-                    state.toast(
-                        format!(
-                            "Schéma {name} préchargé{}",
-                            if enums > 0 { format!(" · {enums} champ(s) enum (Ctrl+Espace)") } else { String::new() }
-                        ),
-                        Tone::Success,
-                        cx,
-                    )
-                });
             }
-            Err(error) => self.schema_error = Some(error.to_string()),
         }
         cx.notify();
     }
 
-    fn set_key_style(&mut self, style: JsonKeyStyle, window: &mut Window, cx: &mut Context<Self>) {
-        self.key_style = style;
-        AppState::global(cx).read(cx).storage.set("json_key_style", &style);
-        let current = self.schema.read(cx).value(cx).to_string();
-        if self.catalog.as_ref().map(|c| c.messages.contains_key(&current)).unwrap_or(false) {
-            self.apply_schema(current, window, cx);
-        }
-        cx.notify();
-    }
-
-    fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let receiver = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Choisir ce dossier".into()),
+    /// Preloads the JSON example of a `.proto` message in the editor.
+    pub fn apply_schema(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let store = SchemaStore::global(cx).read(cx);
+        let Some(template) = store.template(&name) else {
+            AppState::global(cx).update(cx, |state, cx| {
+                state.toast(format!("Message introuvable dans les schémas chargés : {name}"), Tone::Warning, cx)
+            });
+            return;
+        };
+        let hints = store.enum_hints(&name);
+        let enums = hints.len();
+        *self.hints.borrow_mut() = hints;
+        self.schema = Some(name.clone());
+        self.preload_pending = false;
+        self.editor.update(cx, |editor, cx| editor.set_value(template, window, cx));
+        self.revalidate(cx);
+        self.schedule_save(cx);
+        AppState::global(cx).update(cx, |state, cx| {
+            state.toast(
+                format!(
+                    "{} préchargé{}",
+                    kafkaui_core::proto::short_name(&name),
+                    if enums > 0 { format!(" · {enums} champ(s) enum (Ctrl+Espace)") } else { String::new() }
+                ),
+                Tone::Success,
+                cx,
+            )
         });
-        cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = receiver.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = this.update_in(cx, |this, window, cx| {
-                    this.proto_path.update(cx, |input, cx| input.set_value(path.display().to_string(), window, cx));
-                    this.load_schemas(true, None, cx);
-                });
-            }
-        })
-        .detach();
+        cx.notify();
+    }
+
+    fn clear_schema(&mut self, cx: &mut Context<Self>) {
+        self.schema = None;
+        self.preload_pending = false;
+        self.hints.borrow_mut().clear();
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    fn pick_schema(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let page = cx.entity().downgrade();
+        SchemaPicker::open(
+            self.shell.clone(),
+            "Message à précharger",
+            "Précharger",
+            self.schema.clone(),
+            move |name, window, cx| {
+                let _ = page.update(cx, |page, cx| page.apply_schema(name, window, cx));
+            },
+            window,
+            cx,
+        );
     }
 
     fn load_history(&mut self, entry: ProducedMessage, window: &mut Window, cx: &mut Context<Self>) {
@@ -593,74 +456,6 @@ impl ProducerPage {
     }
 
     // ------------------------------------------------------------- render
-
-    fn render_schema_card(&self, m: &M3, cx: &mut Context<Self>) -> impl IntoElement {
-        let bg = m.surface_container_low;
-        let style_index = JsonKeyStyle::ALL.iter().position(|s| *s == self.key_style).unwrap_or(0);
-        let summary = self
-            .catalog
-            .as_ref()
-            .map(|c| format!("{} message(s) · {} fichier(s) .proto", c.messages.len(), c.files.len()));
-        card(m)
-            .gap(px(14.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(icon(IconName::Braces, 20., m.primary))
-                    .child(div().title_medium().child("Schéma (.proto)")),
-            )
-            .child(
-                TextField::new(&self.proto_path).label("Dossier des fichiers .proto").label_bg(bg).dense().trailing(
-                    IconBtn::new("browse", IconName::FolderOpen)
-                        .dense()
-                        .tooltip("Parcourir…")
-                        .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
-                ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(
-                        Btn::tonal("load-proto", "Charger")
-                            .dense()
-                            .icon(IconName::Download)
-                            .loading(self.schema_busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.load_schemas(false, None, cx))),
-                    )
-                    .child(
-                        Btn::text("reload-proto", "Recharger")
-                            .dense()
-                            .icon(IconName::RotateCcw)
-                            .disabled(self.schema_busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.load_schemas(true, None, cx))),
-                    ),
-            )
-            .when(self.schema_busy, |el| el.child(linear_progress("schema-busy", None, m)))
-            .when_some(self.schema_error.clone(), |el, error| el.child(banner(m, Tone::Error, error)))
-            .when(self.catalog.is_some(), |el| {
-                el.child(self.schema.clone()).child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(div().label_medium().text_color(m.on_surface_variant).child("Format des clés JSON"))
-                        .child(
-                            Segmented::new("key-style", style_index)
-                                .dense()
-                                .item("camelCase", None)
-                                .item("PascalCase", None)
-                                .item(".proto", None)
-                                .on_select(cx.listener(|this, index: &usize, window, cx| {
-                                    this.set_key_style(JsonKeyStyle::ALL[*index], window, cx)
-                                })),
-                        ),
-                )
-            })
-            .when_some(summary, |el, text| el.child(div().body_small().text_color(m.on_surface_variant).child(text)))
-    }
 
     fn render_history(&self, m: &M3, cx: &mut Context<Self>) -> impl IntoElement {
         card(m)
@@ -729,23 +524,12 @@ impl ProducerPage {
     }
 }
 
-// Template generated asynchronously while restoring: applied on next render.
-impl ProducerPage {
-    fn take_pending_template(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(template) = self.pending_template.take() {
-            self.editor.update(cx, |editor, cx| editor.set_value(template, window, cx));
-            self.revalidate(cx);
-        }
-    }
-}
-
 impl Render for ProducerPage {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let m = *cx.m3();
         if !AppState::global(cx).read(cx).is_connected() {
             return not_connected(&m, self.shell.clone()).into_any_element();
         }
-        self.take_pending_template(window, cx);
         let json_ok = self.json_status.is_ok();
         let json_empty = matches!(&self.json_status, Err(e) if e.is_empty());
         let can_send = !self.topic.read(cx).value(cx).trim().is_empty() && !json_empty && (json_ok || !self.validate);
@@ -840,6 +624,12 @@ impl Render for ProducerPage {
                             .items_center()
                             .gap(px(8.))
                             .child(div().label_large().text_color(m.on_surface_variant).child("Message"))
+                            .child(schema_chip(
+                                "producer-schema",
+                                self.schema.as_deref(),
+                                cx.listener(|this, _, window, cx| this.pick_schema(window, cx)),
+                                cx.listener(|this, _, _, cx| this.clear_schema(cx)),
+                            ))
                             .child(if json_empty {
                                 pill("vide", m.surface_container_highest, m.on_surface_variant)
                             } else if json_ok {
@@ -961,7 +751,6 @@ impl Render for ProducerPage {
                     .flex_col()
                     .gap(px(16.))
                     .overflow_y_scroll()
-                    .child(self.render_schema_card(&m, cx))
                     .child(self.render_history(&m, cx)),
             )
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {

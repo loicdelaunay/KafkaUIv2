@@ -24,6 +24,9 @@ use crate::state::{AppState, GlobalState};
 use crate::ui::dialog::CloseDialog;
 use gpui_kit::component::input::ShowCompletions;
 
+/// Setting holding the updater network options.
+pub const NETWORK_SETTINGS_KEY: &str = "update_network";
+
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct SavedBounds {
     x: f32,
@@ -44,6 +47,9 @@ fn main() {
             Storage::open_in_memory().expect("in-memory database")
         }
     };
+
+    // Network options of the updater (certificates, proxy).
+    kafkaui_core::updater::configure(storage.get(NETWORK_SETTINGS_KEY).unwrap_or_default());
 
     gpui_kit::application().with_assets(assets::AppAssets).run(move |cx| {
         gpui_kit::init(cx);

@@ -6,6 +6,18 @@ La section de chaque version sert de notes de release (et de changelog affiché 
 
 ## [Unreleased]
 
+### Nouveautés
+- **Options réseau avancées des mises à jour** (Réglages › Mises à jour) : certificats de confiance (système
+  Windows, Mozilla intégrés, ou fichier PEM/DER de l'autorité d'un proxy d'entreprise), proxy HTTPS (sinon
+  `HTTPS_PROXY` ou proxy de Windows), option « Ignorer les erreurs de certificat » (avec confirmation) et bouton
+  « Tester la connexion ».
+
+### Corrections
+- Mises à jour derrière un proxy ou un antivirus qui inspecte le HTTPS : les certificats du système sont utilisés
+  par défaut, ce qui supprime l'erreur « invalid peer certificate » quand son autorité est installée sur le PC ;
+  sinon le message indique où régler les certificats.
+- Un clic sur un interrupteur ne déclenche plus son action deux fois.
+
 ## [1.1.0] - 2026-12-15
 
 ### Nouveautés

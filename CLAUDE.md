@@ -32,7 +32,8 @@ Client Kafka de bureau en Rust : GPUI Kit (`gpui-kit` 1.x, GPUI 0.3) + Material 
 
 - `crates/kafkaui-core` : tout ce qui n'est pas UI (testable sans GPUI). Client Kafka natif basé sur
   `kafka-protocol` (`kafka/`: conn, client, fetch par plages, tail, search), `proto.rs`, `jsonpath.rs`,
-  `format.rs`, `storage.rs` (SQLite à côté de l'exe), `mcp.rs`, `updater.rs` (releases GitHub).
+  `format.rs`, `storage.rs` (SQLite à côté de l'exe), `mcp.rs`, `updater.rs` (releases GitHub ; `NetworkSettings` : certificats système/Mozilla/fichier,
+  proxy, vérification désactivable — réglés dans Réglages › Mises à jour).
 - `crates/kafkaui` : `theme.rs` (schéma M3 dynamique + projection sur le thème gpui-component), `ui/` (composants
   M3, champ texte, combo, table de messages, dialogues), `pages/`, `shell.rs` (rail, barre de titre, snackbars,
   carte de mise à jour, pile de dialogues), `state.rs` (état global), `schemas.rs` (schémas `.proto` partagés :

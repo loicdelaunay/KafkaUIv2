@@ -6,6 +6,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use kafkaui_core::mcp::{self, McpSettings, TOOL_DESCRIPTIONS, new_token};
+use kafkaui_core::updater::{self, CertTrust, NetworkSettings};
 
 use super::{header, page};
 use crate::shell::{PageKind, Shell};
@@ -38,7 +39,20 @@ pub struct SettingsPage {
     clear_results: HashMap<String, Result<(), String>>,
     clearing: bool,
     last_mcp_revision: u64,
+    // Network options of the updater (advanced).
+    net_draft: NetworkSettings,
+    net_ca_file: Entity<InputState>,
+    net_proxy: Entity<InputState>,
+    net_open: bool,
+    net_auto_opened: bool,
+    net_testing: bool,
+    net_test: Option<(Tone, String)>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The update failed because of the HTTPS certificate.
+fn is_certificate_error(state: &UpdateState) -> bool {
+    matches!(state, UpdateState::Failed(error) if error.to_lowercase().contains("certificat"))
 }
 
 impl SettingsPage {
@@ -50,7 +64,33 @@ impl SettingsPage {
         let all_count = input_state("5", prefs.all_count.to_string(), window, cx);
         let max_rows = input_state("2000", prefs.max_rows.to_string(), window, cx);
         let mcp_port = input_state("4318", mcp_draft.port.to_string(), window, cx);
-        let mut subscriptions = vec![cx.observe(&state, |_, _, cx| cx.notify())];
+        let net_draft = updater::network_settings();
+        let net_ca_file = input_state(r"C:\certificats\proxy-entreprise.cer", net_draft.ca_file.clone(), window, cx);
+        let net_proxy = input_state("automatique", net_draft.proxy.clone(), window, cx);
+        let mut subscriptions = vec![
+            cx.observe(&state, |this: &mut Self, state, cx| {
+                // A certificate error opens the network options once.
+                if !this.net_auto_opened && is_certificate_error(&state.read(cx).update) {
+                    this.net_auto_opened = true;
+                    this.net_open = true;
+                }
+                cx.notify()
+            }),
+            cx.subscribe(&net_ca_file, |this: &mut Self, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.net_draft.ca_file = input.read(cx).value().trim().to_string();
+                    this.net_test = None;
+                    cx.notify();
+                }
+            }),
+            cx.subscribe(&net_proxy, |this: &mut Self, input, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.net_draft.proxy = input.read(cx).value().trim().to_string();
+                    this.net_test = None;
+                    cx.notify();
+                }
+            }),
+        ];
         for (input, field) in [(&topic_count, 0u8), (&all_count, 1), (&max_rows, 2)] {
             subscriptions.push(cx.subscribe(input, move |_, input, event: &InputEvent, cx| {
                 if !matches!(event, InputEvent::Change) {
@@ -102,8 +142,291 @@ impl SettingsPage {
             clear_results: HashMap::new(),
             clearing: false,
             last_mcp_revision: 0,
+            net_open: net_draft != NetworkSettings::default() || is_certificate_error(&state.read(cx).update),
+            net_auto_opened: false,
+            net_draft,
+            net_ca_file,
+            net_proxy,
+            net_testing: false,
+            net_test: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    // ------------------------------------------------------- network options
+
+    fn set_trust(&mut self, trust: CertTrust, cx: &mut Context<Self>) {
+        self.net_draft.trust = trust;
+        self.net_test = None;
+        cx.notify();
+    }
+
+    fn set_insecure(&mut self, insecure: bool, cx: &mut Context<Self>) {
+        if !insecure {
+            self.net_draft.insecure = false;
+            self.net_test = None;
+            cx.notify();
+            return;
+        }
+        let page = cx.entity().downgrade();
+        let shell = self.shell.clone();
+        let dialog = cx.new(|cx| {
+            ConfirmDialog::new(
+                shell,
+                "Ignorer les erreurs de certificat ?",
+                "KafkaUI ne vérifiera plus l'identité du serveur des mises à jour : un intermédiaire pourrait \
+                 fournir une fausse version. Préférez « Système » ou le fichier de certificats de votre entreprise \
+                 quand c'est possible.",
+                "Ignorer les erreurs",
+                true,
+                IconName::ShieldAlert,
+                move |_, cx| {
+                    let _ = page.update(cx, |this, cx| {
+                        this.net_draft.insecure = true;
+                        this.net_test = None;
+                        cx.notify();
+                    });
+                },
+                cx,
+            )
+        });
+        let _ = self.shell.update(cx, |shell, cx| shell.open_dialog(dialog, cx));
+    }
+
+    fn browse_ca_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choisir ce fichier".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    let path = path.display().to_string();
+                    this.net_ca_file.update(cx, |input, cx| input.set_value(path.clone(), window, cx));
+                    this.net_draft.ca_file = path;
+                    this.net_test = None;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn test_network(&mut self, cx: &mut Context<Self>) {
+        if self.net_testing {
+            return;
+        }
+        self.net_testing = true;
+        self.net_test = None;
+        cx.notify();
+        let settings = self.net_draft.clone();
+        spawn_blocking(
+            cx,
+            move || updater::test_connection(&settings),
+            |this, result, cx| {
+                this.net_testing = false;
+                this.net_test = Some(match result {
+                    Ok(message) => (Tone::Success, message),
+                    Err(error) => (Tone::Error, error.to_string()),
+                });
+                cx.notify();
+            },
+        );
+    }
+
+    fn save_network(&mut self, cx: &mut Context<Self>) {
+        let settings = self.net_draft.clone();
+        if settings.trust == CertTrust::File
+            && !settings.insecure
+            && let Err(error) = updater::read_certificates(&settings.ca_file)
+        {
+            self.net_test = Some((Tone::Error, error.to_string()));
+            cx.notify();
+            return;
+        }
+        updater::configure(settings.clone());
+        AppState::global(cx).update(cx, |state, cx| {
+            state.storage.set(crate::NETWORK_SETTINGS_KEY, &settings);
+            state.toast("Options réseau enregistrées", Tone::Success, cx);
+            // Retry right away when the last check failed.
+            if matches!(state.update, UpdateState::Failed(_) | UpdateState::Idle) {
+                state.check_updates(false, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    fn reset_network(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.net_draft = NetworkSettings::default();
+        self.net_ca_file.update(cx, |input, cx| input.set_value("", window, cx));
+        self.net_proxy.update(cx, |input, cx| input.set_value("", window, cx));
+        self.net_test = None;
+        cx.notify();
+    }
+
+    fn render_network(&self, m: &M3, cx: &mut Context<Self>) -> impl IntoElement {
+        let bg = m.surface_container_low;
+        let draft = &self.net_draft;
+        let saved = updater::network_settings();
+        let dirty = *draft != saved;
+        let trust_index = CertTrust::ALL.iter().position(|t| *t == draft.trust).unwrap_or(0);
+        let trust_help = match draft.trust {
+            CertTrust::System => {
+                "Certificats installés sur le PC (magasin Windows), y compris l'autorité d'un proxy d'entreprise \
+                 ou d'un antivirus qui inspecte le HTTPS. Recommandé."
+            }
+            CertTrust::Mozilla => {
+                "Liste de certificats racines intégrée à KafkaUI (Mozilla), indépendante du PC. Échoue derrière un \
+                 proxy qui inspecte le HTTPS (« invalid peer certificate »)."
+            }
+            CertTrust::File => {
+                "Certificats intégrés + ceux du fichier choisi, par ex. l'autorité de votre proxy d'entreprise \
+                 exportée depuis le navigateur (.pem / .crt / .cer, PEM ou DER)."
+            }
+        };
+        let open = self.net_open;
+        card(m)
+            .gap(px(16.))
+            .child(
+                div()
+                    .id("net-header")
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .cursor_pointer()
+                    .child(Self::section(
+                        m,
+                        IconName::GlobeLock,
+                        "Options réseau avancées",
+                        "Certificats HTTPS et proxy utilisés pour joindre GitHub",
+                    ))
+                    .child(div().flex_1())
+                    .when(saved.insecure, |el| {
+                        el.child(pill("Certificats ignorés", m.error_container, m.on_error_container))
+                    })
+                    .when(!saved.insecure && saved != NetworkSettings::default(), |el| {
+                        el.child(pill("Personnalisé", m.secondary_container, m.on_secondary_container))
+                    })
+                    .child(icon(
+                        if open { IconName::ChevronUp } else { IconName::ChevronDown },
+                        20.,
+                        m.on_surface_variant,
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.net_open = !this.net_open;
+                        cx.notify();
+                    })),
+            )
+            .when(open, |el| {
+                el.child(divider(m))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(div().label_large().child("Certificats de confiance"))
+                            .child(
+                                div().flex().child(
+                                    Segmented::new("net-trust", trust_index)
+                                        .item("Système", Some(IconName::Monitor))
+                                        .item("Intégrés (Mozilla)", None)
+                                        .item("Fichier", Some(IconName::FileBadge))
+                                        .on_select(cx.listener(|this, index: &usize, _, cx| {
+                                            this.set_trust(CertTrust::ALL[*index], cx)
+                                        })),
+                                ),
+                            )
+                            .child(div().body_medium().text_color(m.on_surface_variant).child(trust_help)),
+                    )
+                    .when(draft.trust == CertTrust::File, |el| {
+                        el.child(
+                            div().pt(px(6.)).child(
+                                TextField::new(&self.net_ca_file)
+                                    .label("Fichier de certificats (.pem, .crt, .cer)")
+                                    .leading(IconName::FileBadge)
+                                    .label_bg(bg)
+                                    .trailing(
+                                        IconBtn::new("net-browse", IconName::FolderOpen)
+                                            .dense()
+                                            .tooltip("Parcourir…")
+                                            .on_click(
+                                                cx.listener(|this, _, window, cx| this.browse_ca_file(window, cx)),
+                                            ),
+                                    ),
+                            ),
+                        )
+                    })
+                    .child(
+                        div().pt(px(6.)).child(
+                            TextField::new(&self.net_proxy)
+                                .label("Proxy HTTPS")
+                                .leading(IconName::Network)
+                                .label_bg(bg)
+                                .supporting(
+                                    "Vide : variable HTTPS_PROXY, sinon proxy de Windows. \
+                                     Ex. http://proxy.entreprise:8080",
+                                ),
+                        ),
+                    )
+                    .child(switch_row(
+                        "net-insecure",
+                        "Ignorer les erreurs de certificat",
+                        Some(
+                            "Déconseillé : le serveur n'est plus authentifié. Dernier recours si aucun réglage de \
+                             certificats ne fonctionne."
+                                .into(),
+                        ),
+                        draft.insecure,
+                        false,
+                        cx,
+                        {
+                            let page = cx.entity().downgrade();
+                            move |value: &bool, _, cx| {
+                                let value = *value;
+                                let _ = page.update(cx, |this, cx| this.set_insecure(value, cx));
+                            }
+                        },
+                    ))
+                    .when(draft.insecure, |el| {
+                        el.child(banner(
+                            m,
+                            Tone::Warning,
+                            "La vérification des certificats est désactivée pour les mises à jour : n'utilisez \
+                             cette option que sur un réseau de confiance.",
+                        ))
+                    })
+                    .when_some(self.net_test.clone(), |el, (tone, text)| el.child(banner(m, tone, text)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                Btn::outlined("net-test", "Tester la connexion")
+                                    .icon(IconName::Network)
+                                    .loading(self.net_testing)
+                                    .tooltip("Interroge GitHub avec ces réglages, sans les enregistrer")
+                                    .on_click(cx.listener(|this, _, _, cx| this.test_network(cx))),
+                            )
+                            .child(
+                                Btn::filled("net-save", "Enregistrer")
+                                    .icon(IconName::Save)
+                                    .disabled(!dirty)
+                                    .on_click(cx.listener(|this, _, _, cx| this.save_network(cx))),
+                            )
+                            .child(div().flex_1())
+                            .child(
+                                Btn::text("net-reset", "Valeurs par défaut")
+                                    .icon(IconName::RotateCcw)
+                                    .disabled(*draft == NetworkSettings::default())
+                                    .on_click(cx.listener(|this, _, window, cx| this.reset_network(window, cx))),
+                            ),
+                    )
+            })
     }
 
     fn render_tabs(&self, m: &M3, cx: &mut Context<Self>) -> impl IntoElement {
@@ -809,73 +1132,83 @@ impl SettingsPage {
         };
         let available = matches!(state.update, UpdateState::Available(_));
         let checking = matches!(state.update, UpdateState::Checking);
-        div().flex().flex_col().gap(px(16.)).child(
-            card(m)
-                .gap(px(16.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(16.))
-                        .child(img(crate::assets::LOGO_PATH).size(px(56.)).rounded(px(14.)))
-                        .child(div().flex().flex_col().flex_1().child(div().title_large().child("KafkaUI")).child(
-                            div().body_medium().text_color(m.on_surface_variant).child(format!(
-                                "Version {} · Rust / GPUI · Material Design 3",
-                                kafkaui_core::APP_VERSION
-                            )),
-                        ))
-                        .child(Btn::text("open-releases", "Notes de version").icon(IconName::ExternalLink).on_click(
-                            |_, _, cx| {
-                                cx.open_url(&format!("https://github.com/{}/releases", kafkaui_core::GITHUB_REPO))
-                            },
-                        )),
-                )
-                .map(|el| match tone {
-                    Some(tone) => el.child(banner(m, tone, status)),
-                    None => el.child(div().body_medium().text_color(m.on_surface_variant).child(status)),
-                })
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(
-                            Btn::filled("check-now", "Rechercher des mises à jour")
-                                .icon(IconName::RefreshCw)
-                                .loading(checking)
-                                .on_click(|_, _, cx| {
-                                    AppState::global(cx).update(cx, |state, cx| state.check_updates(true, cx))
-                                }),
-                        )
-                        .when(available, |el| {
-                            el.child(
-                                Btn::tonal("show-update", "Voir la mise à jour").icon(IconName::Download).on_click(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(
+                card(m)
+                    .gap(px(16.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(16.))
+                            .child(img(crate::assets::LOGO_PATH).size(px(56.)).rounded(px(14.)))
+                            .child(div().flex().flex_col().flex_1().child(div().title_large().child("KafkaUI")).child(
+                                div().body_medium().text_color(m.on_surface_variant).child(format!(
+                                    "Version {} · Rust / GPUI · Material Design 3",
+                                    kafkaui_core::APP_VERSION
+                                )),
+                            ))
+                            .child(
+                                Btn::text("open-releases", "Notes de version").icon(IconName::ExternalLink).on_click(
                                     |_, _, cx| {
-                                        AppState::global(cx).update(cx, |state, cx| {
-                                            state.update_card_open = true;
-                                            cx.notify();
-                                        })
+                                        cx.open_url(&format!(
+                                            "https://github.com/{}/releases",
+                                            kafkaui_core::GITHUB_REPO
+                                        ))
                                     },
                                 ),
+                            ),
+                    )
+                    .map(|el| match tone {
+                        Some(tone) => el.child(banner(m, tone, status)),
+                        None => el.child(div().body_medium().text_color(m.on_surface_variant).child(status)),
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(
+                                Btn::filled("check-now", "Rechercher des mises à jour")
+                                    .icon(IconName::RefreshCw)
+                                    .loading(checking)
+                                    .on_click(|_, _, cx| {
+                                        AppState::global(cx).update(cx, |state, cx| state.check_updates(true, cx))
+                                    }),
                             )
-                        }),
-                )
-                .child(switch_row(
-                    "auto-updates",
-                    "Vérifier automatiquement au démarrage",
-                    Some("Les mises à jour proviennent des releases GitHub du projet".into()),
-                    auto,
-                    false,
-                    cx,
-                    |value: &bool, _, cx| {
-                        let value = *value;
-                        AppState::global(cx).update(cx, |state, cx| {
-                            state.prefs.auto_check_updates = value;
-                            state.save_prefs();
-                            cx.notify();
-                        })
-                    },
-                )),
-        )
+                            .when(available, |el| {
+                                el.child(
+                                    Btn::tonal("show-update", "Voir la mise à jour").icon(IconName::Download).on_click(
+                                        |_, _, cx| {
+                                            AppState::global(cx).update(cx, |state, cx| {
+                                                state.update_card_open = true;
+                                                cx.notify();
+                                            })
+                                        },
+                                    ),
+                                )
+                            }),
+                    )
+                    .child(switch_row(
+                        "auto-updates",
+                        "Vérifier automatiquement au démarrage",
+                        Some("Les mises à jour proviennent des releases GitHub du projet".into()),
+                        auto,
+                        false,
+                        cx,
+                        |value: &bool, _, cx| {
+                            let value = *value;
+                            AppState::global(cx).update(cx, |state, cx| {
+                                state.prefs.auto_check_updates = value;
+                                state.save_prefs();
+                                cx.notify();
+                            })
+                        },
+                    )),
+            )
+            .child(self.render_network(m, cx))
     }
 }
 

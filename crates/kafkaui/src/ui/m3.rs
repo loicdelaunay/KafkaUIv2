@@ -608,7 +608,11 @@ impl RenderOnce for Switch {
             )
             .when(interactive, |el| {
                 let handler = self.on_change.clone().unwrap();
-                el.cursor_pointer().on_click(move |_, window, cx| handler(&!checked, window, cx))
+                el.cursor_pointer().on_click(move |_, window, cx| {
+                    // The row of `switch_row` toggles too: one change per click.
+                    cx.stop_propagation();
+                    handler(&!checked, window, cx)
+                })
             })
     }
 }

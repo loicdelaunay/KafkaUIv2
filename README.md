@@ -38,7 +38,9 @@ connexions, templates…) et `kafkaui.log` dans le même dossier (ou dans `%LOCA
 n'est pas accessible en écriture).
 
 Les nouvelles versions sont détectées automatiquement : une notification apparaît en haut à droite avec le
-changelog, et un clic installe la mise à jour puis redémarre l'application.
+changelog, et un clic installe la mise à jour puis redémarre l'application. Derrière un proxy d'entreprise ou un
+antivirus qui inspecte le HTTPS, voir **Réglages › Mises à jour › Options réseau avancées** (certificats du
+système, fichier de certificats, proxy, ou en dernier recours « Ignorer les erreurs de certificat »).
 
 ## Raccourcis
 

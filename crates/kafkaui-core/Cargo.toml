@@ -24,7 +24,8 @@ async-channel = "2"
 log = { version = "0.4", features = ["std"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 tiny_http = "0.12"
-ureq = { version = "3", features = ["json"] }
+ureq = { version = "3", features = ["json", "platform-verifier", "win-system-proxy"] }
+webpki-root-certs = "1"
 semver = "1"
 self-replace = "1"
 sha2 = "0.10"

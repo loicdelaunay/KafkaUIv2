@@ -6,6 +6,8 @@ La section de chaque version sert de notes de release (et de changelog affiché 
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-15
+
 ### Nouveautés
 - **Options réseau avancées des mises à jour** (Réglages › Mises à jour) : certificats de confiance (système
   Windows, Mozilla intégrés, ou fichier PEM/DER de l'autorité d'un proxy d'entreprise), proxy HTTPS (sinon

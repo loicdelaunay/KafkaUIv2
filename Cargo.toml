@@ -4,7 +4,7 @@ members = ["crates/kafkaui-core", "crates/kafkaui"]
 default-members = ["crates/kafkaui"]
 
 [workspace.package]
-version = "1.1.0"
+version = "1.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/loicdelaunay/KafkaUIv2"

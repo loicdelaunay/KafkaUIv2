@@ -42,6 +42,8 @@ impl SchemasPage {
         let search = input_state("Nom, package ou fichier", "", window, cx);
         let example = cx.new(|cx| EditorState::new(window, cx).language("json").line_number(true));
         let subscriptions = vec![
+            // Theme changes go through AppState.
+            cx.observe(&AppState::global(cx), |_, _, cx| cx.notify()),
             cx.observe_in(&store, window, |this: &mut Self, store, window, cx| {
                 let folder = store.read(cx).folder.clone();
                 if folder != this.seen_folder {

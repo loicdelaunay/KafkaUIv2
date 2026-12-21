@@ -122,20 +122,47 @@ impl Row {
         }
     }
 
+    /// `filters` hold lowercase needles; values are compared without
+    /// allocating (tables can hold 200 000 rows with large values).
     fn matches(&self, filters: &[(Col, String)]) -> bool {
-        filters.iter().all(|(col, needle)| {
-            let haystack = match col {
-                Col::Topic => self.msg.topic.to_lowercase(),
-                Col::Partition => self.msg.partition.to_string(),
-                Col::Offset => self.msg.offset.to_string(),
-                Col::Timestamp => self.time.to_lowercase(),
-                Col::Key => self.msg.key.as_deref().unwrap_or("").to_lowercase(),
-                Col::Size => self.size.to_lowercase(),
-                Col::Value => self.msg.value.as_deref().unwrap_or("").to_lowercase(),
-            };
-            haystack.contains(needle.as_str())
+        filters.iter().all(|(col, needle)| match col {
+            Col::Topic => contains_ignore_case(&self.msg.topic, needle),
+            Col::Partition => contains_ignore_case(&self.msg.partition.to_string(), needle),
+            Col::Offset => contains_ignore_case(&self.msg.offset.to_string(), needle),
+            Col::Timestamp => contains_ignore_case(&self.time, needle),
+            Col::Key => contains_ignore_case(self.msg.key.as_deref().unwrap_or(""), needle),
+            Col::Size => contains_ignore_case(&self.size, needle),
+            Col::Value => contains_ignore_case(self.msg.value.as_deref().unwrap_or(""), needle),
         })
     }
+}
+
+/// Case insensitive `contains` for a lowercase `needle`; no allocation when the
+/// needle is ASCII (the usual case).
+fn contains_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if !needle.is_ascii() {
+        return haystack.to_lowercase().contains(needle);
+    }
+    let (hay, pattern) = (haystack.as_bytes(), needle.as_bytes());
+    if pattern.len() > hay.len() {
+        return false;
+    }
+    let (first, first_upper) = (pattern[0], pattern[0].to_ascii_uppercase());
+    (0..=hay.len() - pattern.len()).any(|start| {
+        let byte = hay[start];
+        (byte == first || byte == first_upper) && hay[start..start + pattern.len()].eq_ignore_ascii_case(pattern)
+    })
+}
+
+/// Kind of the selected value, computed once on selection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DetailKind {
+    Json,
+    Text,
+    Empty,
 }
 
 pub struct MessageView {
@@ -154,6 +181,8 @@ pub struct MessageView {
     live_error: Option<String>,
     received: u64,
     selected: Option<Rc<Row>>,
+    filter_task: Option<Task<()>>,
+    detail_kind: DetailKind,
     detail_editor: Entity<EditorState>,
     scroll: UniformListScrollHandle,
     resizing: Option<(usize, f32, f32)>,
@@ -188,7 +217,11 @@ impl MessageView {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filtrer…"));
             subscriptions.push(cx.subscribe(&input, move |this: &mut Self, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
-                    this.update_filters(cx);
+                    // Filter once typing pauses: each pass scans every row.
+                    this.filter_task = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_millis(150)).await;
+                        let _ = this.update(cx, |this, cx| this.update_filters(cx));
+                    }));
                 }
             }));
             filter_inputs.insert(col, input);
@@ -239,6 +272,8 @@ impl MessageView {
             live_error: None,
             received: 0,
             selected: None,
+            detail_kind: DetailKind::Empty,
+            filter_task: None,
             detail_editor,
             scroll: UniformListScrollHandle::new(),
             resizing: None,
@@ -374,7 +409,16 @@ impl MessageView {
             self.toast("Non connecté à un broker.", Tone::Warning, cx);
             return;
         };
-        let count = self.count_input.read(cx).value().trim().parse::<usize>().unwrap_or(50).clamp(1, 100_000);
+        // Per partition; the table keeps `max_rows` at most, reading more is wasted.
+        let count = self
+            .count_input
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(50)
+            .clamp(1, 100_000)
+            .min(self.max_rows.max(1));
         let topics = self.topics(cx);
         let all = self.mode == ViewMode::All;
         self.loading = true;
@@ -418,7 +462,9 @@ impl MessageView {
         let Some(client) = state.read(cx).client() else {
             return;
         };
-        let (sender, receiver) = async_channel::bounded::<TailEvent>(2000);
+        // Few batches in flight: the tail waits (back-pressure) rather than
+        // piling up megabytes while the UI is busy.
+        let (sender, receiver) = async_channel::bounded::<TailEvent>(64);
         self.live = Some(client.tail(target, sender));
         self.live_error = None;
         self.live_generation += 1;
@@ -491,14 +537,29 @@ impl MessageView {
     }
 
     fn select(&mut self, row: Rc<Row>, window: &mut Window, cx: &mut Context<Self>) {
-        let text = row
-            .msg
-            .value
-            .as_deref()
-            .map(|v| {
-                if v.len() < 2 * 1024 * 1024 { pretty_json(v).unwrap_or_else(|| v.to_string()) } else { v.to_string() }
-            })
-            .unwrap_or_default();
+        /// Text shown in the editor (the full value stays copyable).
+        const MAX_DETAIL_TEXT: usize = 256 * 1024;
+        let value = row.msg.value.as_deref().unwrap_or_default();
+        let pretty = if value.len() <= 2 * 1024 * 1024 { pretty_json(value) } else { None };
+        self.detail_kind = if value.trim().is_empty() {
+            DetailKind::Empty
+        } else if pretty.is_some() || kafkaui_core::format::validate_json(value).is_ok() {
+            DetailKind::Json
+        } else {
+            DetailKind::Text
+        };
+        let mut text = pretty.unwrap_or_else(|| value.to_string());
+        if text.len() > MAX_DETAIL_TEXT {
+            let mut cut = MAX_DETAIL_TEXT;
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            text.truncate(cut);
+            text.push_str(&format!(
+                "\n\n… affichage tronqué ({} au total) : « Copier la valeur » copie le message complet.",
+                format_bytes(value.len() as u64)
+            ));
+        }
         self.detail_editor.update(cx, |editor, cx| editor.set_value(text, window, cx));
         self.selected = Some(row);
         cx.notify();
@@ -935,9 +996,10 @@ impl MessageView {
     }
 
     fn render_detail(&self, row: &Rc<Row>, m: &M3, cx: &mut Context<Self>) -> impl IntoElement {
-        let msg = row.msg.clone();
-        let value = msg.value.clone().unwrap_or_default();
-        let is_json = !value.trim().is_empty() && kafkaui_core::format::validate_json(&value).is_ok();
+        // Values can be megabytes: nothing here copies or parses them (the
+        // kind is computed once on selection, copies happen on click).
+        let msg = &row.msg;
+        let kind = self.detail_kind;
         let meta = |label: &'static str, value: SharedString| {
             div()
                 .flex()
@@ -946,9 +1008,9 @@ impl MessageView {
                 .child(div().label_small().text_color(m.on_surface_variant).child(label))
                 .child(div().body_medium().text_color(m.on_surface).truncate().child(value))
         };
-        let copy_value = value.clone();
-        let copy_key = msg.key.clone().unwrap_or_default();
-        let replay = msg.clone();
+        let copy_value = row.clone();
+        let copy_key = row.clone();
+        let replay = row.clone();
         let shell = self.shell.clone();
         div()
             .flex()
@@ -1001,7 +1063,8 @@ impl MessageView {
                             .child(div().flex_1())
                             .child(IconBtn::new("copy-key", IconName::Copy).dense().tooltip("Copier la clé").on_click(
                                 move |_, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(copy_key.clone()));
+                                    let key = copy_key.msg.key.clone().unwrap_or_default();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(key));
                                 },
                             )),
                     )
@@ -1049,19 +1112,20 @@ impl MessageView {
                     .items_center()
                     .gap(px(8.))
                     .child(div().label_large().text_color(m.on_surface_variant).child("Valeur"))
-                    .child(if is_json {
-                        pill("JSON valide", m.success_container, m.on_success_container)
-                    } else if value.is_empty() {
-                        pill("vide", m.surface_container_highest, m.on_surface_variant)
-                    } else {
-                        pill("texte brut", m.warning_container, m.on_warning_container)
+                    .child(match kind {
+                        DetailKind::Json => pill("JSON valide", m.success_container, m.on_success_container),
+                        DetailKind::Empty => pill("vide", m.surface_container_highest, m.on_surface_variant),
+                        DetailKind::Text => pill("texte brut", m.warning_container, m.on_warning_container),
                     })
                     .child(div().flex_1())
                     .child(
                         IconBtn::new("copy-value", IconName::Copy)
                             .dense()
                             .tooltip("Copier la valeur")
-                            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_value.clone()))),
+                            .on_click(move |_, _, cx| {
+                                let value = copy_value.msg.value.clone().unwrap_or_default();
+                                cx.write_to_clipboard(ClipboardItem::new_string(value))
+                            }),
                     ),
             )
             .child(
@@ -1084,7 +1148,7 @@ impl MessageView {
                             .icon(IconName::Send)
                             .tooltip("Ouvrir ce message dans le Producer")
                             .on_click(move |_, window, cx| {
-                                let message = replay.clone();
+                                let message = replay.msg.clone();
                                 let _ = shell.update(cx, |shell, cx| {
                                     shell.produce(
                                         Some(message.topic.to_string()),
@@ -1101,8 +1165,9 @@ impl MessageView {
                             .dense()
                             .icon(IconName::Clipboard)
                             .on_click({
-                                let msg = msg.clone();
+                                let row = row.clone();
                                 move |_, _, cx| {
+                                    let msg = &row.msg;
                                     let json = serde_json::json!({
                                         "topic": &*msg.topic,
                                         "partition": msg.partition,
@@ -1151,5 +1216,23 @@ impl Render for MessageView {
                     None => table,
                 }),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::contains_ignore_case;
+
+    #[test]
+    fn contains_ignores_case_without_allocating() {
+        assert!(contains_ignore_case("Order CREATED", "created"));
+        assert!(contains_ignore_case("{\"status\":\"Paid\"}", "paid"));
+        assert!(contains_ignore_case("abc", ""));
+        assert!(!contains_ignore_case("ab", "abc"));
+        assert!(!contains_ignore_case("payment", "paid"));
+        // Non ASCII needles fall back to a lowercase copy.
+        assert!(contains_ignore_case("Événement Créé", "créé"));
+        // Multi-byte haystacks with ASCII needles.
+        assert!(contains_ignore_case("données — Total", "total"));
     }
 }

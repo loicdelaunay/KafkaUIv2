@@ -93,7 +93,15 @@ impl SettingsPage {
         ];
         for (input, field) in [(&topic_count, 0u8), (&all_count, 1), (&max_rows, 2)] {
             subscriptions.push(cx.subscribe(input, move |_, input, event: &InputEvent, cx| {
-                if !matches!(event, InputEvent::Change) {
+                // The row limit trims every message table: apply it once typed
+                // (Enter or leaving the field), not on each key ("5000" would
+                // first cut everything to 100 rows).
+                let apply = if field == 2 {
+                    matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. })
+                } else {
+                    matches!(event, InputEvent::Change)
+                };
+                if !apply {
                     return;
                 }
                 let Ok(value) = input.read(cx).value().trim().parse::<usize>() else {
@@ -856,6 +864,7 @@ impl SettingsPage {
                 this.clearing = false;
                 let failed = results.iter().filter(|(_, r)| r.is_err()).count();
                 let total = results.len();
+                let cleared: Vec<String> = results.iter().map(|(topic, _)| topic.clone()).collect();
                 this.clear_results = results.into_iter().collect();
                 AppState::global(cx).update(cx, |state, cx| {
                     if failed == 0 {
@@ -863,7 +872,7 @@ impl SettingsPage {
                     } else {
                         state.toast(format!("{failed} topic(s) en erreur sur {total}"), Tone::Error, cx);
                     }
-                    state.refresh_topics(cx);
+                    state.refresh_topic_stats(cleared, cx);
                 });
                 cx.notify();
             },

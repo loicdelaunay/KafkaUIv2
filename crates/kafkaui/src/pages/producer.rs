@@ -38,6 +38,7 @@ struct ProducerState {
 
 pub struct ProducerPage {
     shell: WeakEntity<Shell>,
+    topics_seen: Option<(u64, bool)>,
     topic: Entity<Combo>,
     key: Entity<InputState>,
     partition: Entity<InputState>,
@@ -107,8 +108,14 @@ impl ProducerPage {
             cx.subscribe(&topic, |this: &mut Self, _, _: &ComboEvent, cx| this.schedule_save(cx)),
             cx.observe_in(&schemas, window, |this: &mut Self, _, window, cx| this.schemas_changed(window, cx)),
             cx.observe(&app, |this: &mut Self, app, cx| {
-                let items = app.read(cx).topic_names().into_iter().map(ComboItem::new).collect();
-                this.topic.update(cx, |combo, cx| combo.set_items(items, cx));
+                // Rebuilding the suggestions also resets the combo highlight:
+                // only when the topic list changed.
+                let key = (app.read(cx).topics_rev, app.read(cx).prefs.show_internal_topics);
+                if this.topics_seen != Some(key) {
+                    this.topics_seen = Some(key);
+                    let items = app.read(cx).topic_names().into_iter().map(ComboItem::new).collect();
+                    this.topic.update(cx, |combo, cx| combo.set_items(items, cx));
+                }
                 cx.notify();
             }),
         ];
@@ -124,6 +131,7 @@ impl ProducerPage {
 
         let mut page = Self {
             shell,
+            topics_seen: None,
             topic,
             key,
             partition,
@@ -299,7 +307,8 @@ impl ProducerPage {
                         );
                         AppState::global(cx).update(cx, |state, cx| {
                             state.toast(text, Tone::Success, cx);
-                            state.refresh_topics(cx);
+                            // Only this topic's count changed.
+                            state.refresh_topic_stats(vec![message.topic.clone()], cx);
                         });
                     }
                     Err(error) => {
@@ -333,12 +342,25 @@ impl ProducerPage {
                     if !this.looping || this.loop_generation != generation {
                         return None;
                     }
-                    let client = AppState::global(cx).read(cx).client()?;
-                    let message = this.build_message(cx).ok()?;
-                    Some((client, message, this.delay_ms(cx)))
+                    let Some(client) = AppState::global(cx).read(cx).client() else {
+                        return Some(Err("Envoi répété arrêté : connexion perdue.".to_string()));
+                    };
+                    Some(match this.build_message(cx) {
+                        Ok(message) => Ok((client, message, this.delay_ms(cx))),
+                        Err(error) => Err(format!("Envoi répété arrêté : {error}")),
+                    })
                 });
-                let Ok(Some((client, message, delay))) = prepared else {
-                    break;
+                let (client, message, delay) = match prepared {
+                    Ok(Some(Ok(prepared))) => prepared,
+                    Ok(Some(Err(reason))) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.looping = false;
+                            AppState::global(cx).update(cx, |state, cx| state.toast(reason, Tone::Warning, cx));
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    _ => break,
                 };
                 let outgoing = message.clone();
                 let result = cx.background_spawn(async move { client.produce(&outgoing) }).await;

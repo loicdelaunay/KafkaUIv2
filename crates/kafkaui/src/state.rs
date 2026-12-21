@@ -126,6 +126,14 @@ pub struct AppState {
     pub topics_loading: bool,
     pub topics_error: Option<String>,
     pub stats: HashMap<String, TopicStats>,
+    /// Bumped whenever `topics` or `stats` change (views cache on it).
+    pub topics_rev: u64,
+    /// Bumped when the saved connections change.
+    pub connections_rev: u64,
+    /// Bumped on connect/disconnect: older topic refreshes are ignored.
+    refresh_generation: u64,
+    /// A refresh was asked while one was running: run it again after.
+    refresh_queued: bool,
     pub prefs: Prefs,
     pub mcp_settings: McpSettings,
     pub mcp_status: Arc<McpStatus>,
@@ -144,13 +152,37 @@ pub struct GlobalState(pub Entity<AppState>);
 
 impl Global for GlobalState {}
 
+/// Result of background work that can stand for a panic of that work, so
+/// that `done` still runs (loading flags are reset, the error is shown).
+pub trait FromPanic {
+    fn from_panic(message: String) -> Self;
+}
+
+impl<T> FromPanic for kafkaui_core::Result<T> {
+    fn from_panic(message: String) -> Self {
+        Err(kafkaui_core::Error::new(message))
+    }
+}
+
+impl<T> FromPanic for Vec<T> {
+    fn from_panic(_message: String) -> Self {
+        Vec::new()
+    }
+}
+
 /// Runs blocking `work` on the background executor, then `done` on the entity.
-pub fn spawn_blocking<V: 'static, T: Send + 'static>(
+/// A panic of `work` is logged and turned into an error result.
+pub fn spawn_blocking<V: 'static, T: FromPanic + Send + 'static>(
     cx: &mut Context<V>,
     work: impl FnOnce() -> T + Send + 'static,
     done: impl FnOnce(&mut V, T, &mut Context<V>) + 'static,
 ) {
-    let task = cx.background_spawn(async move { work() });
+    let task = cx.background_spawn(async move {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).unwrap_or_else(|payload| {
+            let message = kafkaui_core::logging::panic_message(payload.as_ref());
+            T::from_panic(format!("Erreur interne : {message} (détails dans kafkaui.log)"))
+        })
+    });
     cx.spawn(async move |this, cx| {
         let result = task.await;
         let _ = this.update(cx, |this, cx| done(this, result, cx));
@@ -176,6 +208,10 @@ impl AppState {
             topics_loading: false,
             topics_error: None,
             stats: HashMap::new(),
+            topics_rev: 0,
+            connections_rev: 0,
+            refresh_generation: 0,
+            refresh_queued: false,
             prefs,
             mcp_settings,
             mcp_status: Arc::new(McpStatus::default()),
@@ -273,8 +309,16 @@ impl AppState {
                     Ok((client, cluster)) => {
                         this.slot.set(Some(client));
                         this.cluster = cluster;
+                        // Another cluster: forget the previous topics and any refresh in flight.
+                        this.refresh_generation += 1;
+                        this.topics_loading = false;
+                        this.refresh_queued = false;
+                        this.topics.clear();
+                        this.stats.clear();
+                        this.topics_rev += 1;
                         this.status = ConnStatus::Connected(bootstrap.clone());
                         let _ = this.storage.touch_connection(&bootstrap, None);
+                        this.connections_rev += 1;
                         this.storage.set("last_connection", &bootstrap);
                         this.toast(format!("Connecté à {bootstrap}"), Tone::Success, cx);
                         this.refresh_topics(cx);
@@ -294,17 +338,27 @@ impl AppState {
         self.status = ConnStatus::Disconnected;
         self.topics.clear();
         self.stats.clear();
+        self.topics_rev += 1;
+        self.refresh_generation += 1;
+        self.topics_loading = false;
+        self.refresh_queued = false;
         self.cluster = None;
         self.storage.remove("last_connection");
         self.toast("Déconnecté", Tone::Info, cx);
         cx.notify();
     }
 
-    /// Reloads the topic list and their message counts.
+    /// Reloads the topic list and their message counts. Calls made while a
+    /// refresh runs are merged into one more refresh.
     pub fn refresh_topics(&mut self, cx: &mut Context<Self>) {
         let Some(client) = self.client() else {
             return;
         };
+        if self.topics_loading {
+            self.refresh_queued = true;
+            return;
+        }
+        let generation = self.refresh_generation;
         self.topics_loading = true;
         cx.notify();
         spawn_blocking(
@@ -316,12 +370,17 @@ impl AppState {
                 let cluster = client.cluster_info().ok();
                 Ok::<_, kafkaui_core::Error>((topics, stats, cluster))
             },
-            |this, result, cx| {
+            move |this, result, cx| {
+                if generation != this.refresh_generation {
+                    // Disconnected or connected elsewhere meanwhile.
+                    return;
+                }
                 this.topics_loading = false;
                 match result {
                     Ok((topics, stats, cluster)) => {
                         this.topics = topics;
                         this.stats = stats;
+                        this.topics_rev += 1;
                         if cluster.is_some() {
                             this.cluster = cluster;
                         }
@@ -332,7 +391,37 @@ impl AppState {
                         this.toast(error.to_string(), Tone::Error, cx);
                     }
                 }
+                if std::mem::take(&mut this.refresh_queued) {
+                    this.refresh_topics(cx);
+                }
                 cx.notify();
+            },
+        );
+    }
+
+    /// Refreshes the message counts of a few topics only (after a send, a
+    /// purge…); a topic not listed yet (auto-created) reloads everything.
+    pub fn refresh_topic_stats(&mut self, topics: Vec<String>, cx: &mut Context<Self>) {
+        let Some(client) = self.client() else {
+            return;
+        };
+        if topics.iter().any(|name| !self.topics.iter().any(|t| &t.name == name)) {
+            self.refresh_topics(cx);
+            return;
+        }
+        let generation = self.refresh_generation;
+        spawn_blocking(
+            cx,
+            move || client.topic_stats(&topics),
+            move |this, result, cx| {
+                if generation != this.refresh_generation {
+                    return;
+                }
+                if let Ok(stats) = result {
+                    this.stats.extend(stats);
+                    this.topics_rev += 1;
+                    cx.notify();
+                }
             },
         );
     }

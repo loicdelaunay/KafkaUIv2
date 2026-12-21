@@ -832,7 +832,7 @@ pub fn linear_progress(id: impl Into<ElementId>, value: Option<f32>, m: &M3) -> 
         None => track
             .child(div().absolute().top_0().h_full().w(relative(0.35)).rounded_full().bg(m.primary).with_animation(
                 id,
-                Animation::new(Duration::from_millis(1400)).repeat().with_easing(ease_in_out),
+                Animation::new(Duration::from_millis(1400)).repeat().with_easing(ease_in_out).with_max_fps(30.),
                 |el, delta| el.left(relative(delta * 1.35 - 0.35)),
             ))
             .into_any_element(),
@@ -889,7 +889,7 @@ pub fn pill(text: impl Into<SharedString>, bg: Hsla, fg: Hsla) -> Div {
 pub fn live_dot(id: impl Into<ElementId>, color: Hsla) -> impl IntoElement {
     div().size(px(8.)).rounded_full().bg(color).with_animation(
         id,
-        Animation::new(Duration::from_millis(1200)).repeat().with_easing(ease_in_out),
+        Animation::new(Duration::from_millis(1200)).repeat().with_easing(ease_in_out).with_max_fps(12.),
         move |el, delta| el.opacity(0.35 + 0.65 * (1. - (delta * 2. - 1.).abs())),
     )
 }

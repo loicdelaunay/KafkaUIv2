@@ -17,6 +17,7 @@ pub struct ConnectPage {
     shell: WeakEntity<Shell>,
     bootstrap: Entity<InputState>,
     saved: Vec<SavedConnection>,
+    saved_rev: u64,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -30,7 +31,13 @@ impl ConnectPage {
         };
         let bootstrap = input_state("localhost:9092", initial, window, cx);
         let mut subscriptions = vec![cx.observe(&state, |this: &mut Self, state, cx| {
-            this.saved = state.read(cx).storage.connections();
+            // AppState notifies often (snackbars, progress): read SQLite only
+            // when the saved connections changed.
+            let rev = state.read(cx).connections_rev;
+            if rev != this.saved_rev {
+                this.saved_rev = rev;
+                this.saved = state.read(cx).storage.connections();
+            }
             cx.notify();
         })];
         subscriptions.push(cx.subscribe_in(&bootstrap, window, |this: &mut Self, _, event: &InputEvent, _, cx| {
@@ -38,7 +45,8 @@ impl ConnectPage {
                 this.connect(cx);
             }
         }));
-        Self { shell, bootstrap, saved: state.read(cx).storage.connections(), _subscriptions: subscriptions }
+        let saved_rev = state.read(cx).connections_rev;
+        Self { shell, bootstrap, saved: state.read(cx).storage.connections(), saved_rev, _subscriptions: subscriptions }
     }
 
     fn connect(&mut self, cx: &mut Context<Self>) {
@@ -305,6 +313,7 @@ impl Render for ConnectPage {
                                                 cx.stop_propagation();
                                                 AppState::global(cx).update(cx, |state, cx| {
                                                     let _ = state.storage.delete_connection(id);
+                                                    state.connections_rev += 1;
                                                     cx.notify();
                                                 });
                                             }),
@@ -338,6 +347,7 @@ impl RenameDialog {
         let id = self.saved.id;
         AppState::global(cx).update(cx, |state, cx| {
             let _ = state.storage.rename_connection(id, &name);
+            state.connections_rev += 1;
             cx.notify();
         });
         let _ = self.shell.update(cx, |shell, cx| shell.close_dialog(cx));

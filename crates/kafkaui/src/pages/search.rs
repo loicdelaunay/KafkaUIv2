@@ -17,6 +17,7 @@ use crate::ui::text_field::{TextField, input_state};
 /// Full text / regex search across topics, newest first, paginated.
 pub struct SearchPage {
     shell: WeakEntity<Shell>,
+    topics_seen: Option<(u64, bool)>,
     topic_picker: Entity<Combo>,
     topics: Vec<String>,
     text: Entity<InputState>,
@@ -52,8 +53,12 @@ impl SearchPage {
         let results = cx.new(|cx| MessageView::new(shell.clone(), ViewMode::Static, window, cx));
         let mut subscriptions = vec![
             cx.observe(&state, |this: &mut Self, state, cx| {
-                let items = state.read(cx).topic_names().into_iter().map(ComboItem::new).collect();
-                this.topic_picker.update(cx, |combo, cx| combo.set_items(items, cx));
+                let key = (state.read(cx).topics_rev, state.read(cx).prefs.show_internal_topics);
+                if this.topics_seen != Some(key) {
+                    this.topics_seen = Some(key);
+                    let items = state.read(cx).topic_names().into_iter().map(ComboItem::new).collect();
+                    this.topic_picker.update(cx, |combo, cx| combo.set_items(items, cx));
+                }
                 cx.notify();
             }),
             cx.subscribe_in(&topic_picker, window, |this: &mut Self, combo, event: &ComboEvent, window, cx| {
@@ -77,6 +82,7 @@ impl SearchPage {
         topic_picker.update(cx, |combo, cx| combo.set_items(items, cx));
         Self {
             shell,
+            topics_seen: None,
             topic_picker,
             topics: Vec::new(),
             text,

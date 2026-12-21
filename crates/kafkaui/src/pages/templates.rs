@@ -136,7 +136,10 @@ impl TemplatesPage {
                         if this.timer_generation != generation {
                             return false;
                         }
-                        this.refresh_watches(cx);
+                        // Poll Kafka only while the watches are on screen.
+                        if this.watches_visible(cx) {
+                            this.refresh_watches(cx);
+                        }
                         true
                     })
                     .unwrap_or(false);
@@ -146,6 +149,11 @@ impl TemplatesPage {
             }
         })
         .detach();
+    }
+
+    fn watches_visible(&self, cx: &App) -> bool {
+        self.tab == Tab::Watches
+            && self.shell.upgrade().is_some_and(|shell| shell.read(cx).current_page() == PageKind::Templates)
     }
 
     /// Reads the latest messages of every watched topic in one pass.
@@ -352,6 +360,10 @@ impl TemplatesPage {
                 }))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.tab = value;
+                    if value == Tab::Watches {
+                        // The timer skips hidden watches: catch up when shown.
+                        this.refresh_watches(cx);
+                    }
                     cx.notify();
                 }))
         };

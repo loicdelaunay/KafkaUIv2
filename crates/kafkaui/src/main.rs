@@ -38,7 +38,12 @@ struct SavedBounds {
 
 fn main() {
     kafkaui_core::logging::init(&kafkaui_core::paths::log_path());
+    kafkaui_core::logging::install_panic_hook();
     log::info!("KafkaUI {} starting", kafkaui_core::APP_VERSION);
+    let previous_crash = std::fs::read_to_string(kafkaui_core::logging::crash_marker_path()).ok();
+    if previous_crash.is_some() {
+        let _ = std::fs::remove_file(kafkaui_core::logging::crash_marker_path());
+    }
     kafkaui_core::updater::cleanup();
     let storage = match Storage::open(&kafkaui_core::paths::db_path()) {
         Ok(storage) => storage,
@@ -85,6 +90,13 @@ fn main() {
 
         state.update(cx, |state, cx| {
             state.check_whats_new(cx);
+            if let Some(crash) = previous_crash.as_deref() {
+                state.toast(
+                    format!("KafkaUI s'est fermé à cause d'une erreur interne : {crash}. Détails dans kafkaui.log."),
+                    crate::ui::m3::Tone::Error,
+                    cx,
+                );
+            }
             let demo = cfg!(debug_assertions) && std::env::args().any(|a| a == "--demo-update");
             if state.prefs.auto_check_updates && !demo {
                 cx.spawn(async move |this, cx| {

@@ -135,6 +135,8 @@ impl TopicPage {
                         return;
                     };
                     let name = topic.clone();
+                    let name_after = topic.clone();
+                    let name_stats = topic.clone();
                     let page = page.clone();
                     let shell_after = shell_after.clone();
                     let window_handle = window.window_handle();
@@ -150,25 +152,34 @@ impl TopicPage {
                                             Tone::Success,
                                             cx,
                                         );
-                                        if delete {
-                                            let _ = window_handle.update(cx, |_, window, cx| {
-                                                let _ = shell_after.update(cx, |shell, cx| {
-                                                    shell.navigate(PageKind::Topics, window, cx)
+                                        // The pages read AppState: update them once this
+                                        // AppState update is over (reading it now panics).
+                                        cx.defer(move |cx| {
+                                            if delete {
+                                                let _ = window_handle.update(cx, |_, window, cx| {
+                                                    let _ = shell_after.update(cx, |shell, cx| {
+                                                        shell.forget_topic(&name_after, cx);
+                                                        shell.navigate(PageKind::Topics, window, cx)
+                                                    });
                                                 });
-                                            });
-                                        } else {
-                                            let _ = page.update(cx, |page, cx| {
-                                                page.messages.update(cx, |view, cx| view.clear(cx));
-                                                page.overview = None;
-                                                if page.tab == Tab::Partitions {
-                                                    page.load_overview(cx);
-                                                }
-                                            });
-                                        }
+                                            } else {
+                                                let _ = page.update(cx, |page, cx| {
+                                                    page.messages.update(cx, |view, cx| view.clear(cx));
+                                                    page.overview = None;
+                                                    if page.tab == Tab::Partitions {
+                                                        page.load_overview(cx);
+                                                    }
+                                                });
+                                            }
+                                        });
                                     }
                                     Err(error) => state.toast(error.to_string(), Tone::Error, cx),
                                 }
-                                state.refresh_topics(cx);
+                                if delete {
+                                    state.refresh_topics(cx);
+                                } else {
+                                    state.refresh_topic_stats(vec![name_stats], cx);
+                                }
                             },
                         );
                     });

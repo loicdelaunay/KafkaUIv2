@@ -172,6 +172,22 @@ impl Shell {
         cx.notify();
     }
 
+    /// The page shown in this window.
+    pub fn current_page(&self) -> PageKind {
+        self.page
+    }
+
+    /// Drops the detail page of a deleted topic (stopping its live tail).
+    pub fn forget_topic(&mut self, topic: &str, cx: &mut Context<Self>) {
+        if self.topic.as_ref().is_some_and(|page| page.read(cx).topic() == topic) {
+            self.topic = None;
+            if self.page == PageKind::Topic && self.topics.is_some() {
+                self.page = PageKind::Topics;
+            }
+            cx.notify();
+        }
+    }
+
     /// Opens the detail page of a topic.
     pub fn open_topic(&mut self, topic: String, window: &mut Window, cx: &mut Context<Self>) {
         let reuse = self.topic.as_ref().map(|page| page.read(cx).topic() == topic).unwrap_or(false);
@@ -365,17 +381,23 @@ impl Shell {
             .child(settings)
     }
 
+    /// The current page as a cached view: it is rendered again only when it
+    /// (or something inside it) notifies, not on every frame of the shell
+    /// (rail animations, snackbars, dialogs).
     fn render_page(&self) -> AnyElement {
+        fn cached<V: Render>(page: &Option<Entity<V>>) -> Option<AnyElement> {
+            page.clone().map(|p| p.cached(StyleRefinement::default().size_full()).into_any_element())
+        }
         match self.page {
-            PageKind::Connect => self.connect.clone().map(|p| p.into_any_element()),
-            PageKind::Topics => self.topics.clone().map(|p| p.into_any_element()),
-            PageKind::Topic => self.topic.clone().map(|p| p.into_any_element()),
-            PageKind::Messages => self.messages.clone().map(|p| p.into_any_element()),
-            PageKind::Search => self.search.clone().map(|p| p.into_any_element()),
-            PageKind::Producer => self.producer.clone().map(|p| p.into_any_element()),
-            PageKind::Templates => self.templates.clone().map(|p| p.into_any_element()),
-            PageKind::Schemas => self.schemas.clone().map(|p| p.into_any_element()),
-            PageKind::Settings => self.settings.clone().map(|p| p.into_any_element()),
+            PageKind::Connect => cached(&self.connect),
+            PageKind::Topics => cached(&self.topics),
+            PageKind::Topic => cached(&self.topic),
+            PageKind::Messages => cached(&self.messages),
+            PageKind::Search => cached(&self.search),
+            PageKind::Producer => cached(&self.producer),
+            PageKind::Templates => cached(&self.templates),
+            PageKind::Schemas => cached(&self.schemas),
+            PageKind::Settings => cached(&self.settings),
         }
         .unwrap_or_else(|| div().into_any_element())
     }

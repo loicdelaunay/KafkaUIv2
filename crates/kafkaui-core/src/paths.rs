@@ -15,8 +15,14 @@ pub fn exe_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Folder used for the database and the log file.
+/// Folder used for the database and the log file (resolved once: checking
+/// that the exe folder is writable creates a file).
 pub fn data_dir() -> PathBuf {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(resolve_data_dir).clone()
+}
+
+fn resolve_data_dir() -> PathBuf {
     let dir = exe_dir();
     if is_writable(&dir) {
         return dir;

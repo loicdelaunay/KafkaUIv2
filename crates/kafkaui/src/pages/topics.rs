@@ -23,8 +23,28 @@ enum SortBy {
     Messages,
 }
 
+/// Inputs of the filtered and sorted list (recomputed only when they change).
+#[derive(Clone, PartialEq, Eq)]
+struct ListKey {
+    topics_rev: u64,
+    show_internal: bool,
+    query: String,
+    partitions: String,
+    replication: String,
+    sort: SortBy,
+    descending: bool,
+}
+
+struct ListCache {
+    key: ListKey,
+    rows: Rc<Vec<(TopicInfo, i64)>>,
+    /// Visible topics, their partitions and messages (before filters).
+    totals: (usize, i64, i64),
+}
+
 pub struct TopicsPage {
     shell: WeakEntity<Shell>,
+    cache: Option<ListCache>,
     search: Entity<InputState>,
     partitions_filter: Entity<InputState>,
     replication_filter: Entity<InputState>,
@@ -52,6 +72,7 @@ impl TopicsPage {
         }
         Self {
             shell,
+            cache: None,
             search,
             partitions_filter,
             replication_filter,
@@ -61,30 +82,47 @@ impl TopicsPage {
         }
     }
 
-    fn filtered(&self, cx: &App) -> Vec<(TopicInfo, i64)> {
+    /// The filtered and sorted topics with the totals, from the cache when
+    /// nothing changed (renders happen on every hover, live update…).
+    fn list(&mut self, cx: &App) -> (Rc<Vec<(TopicInfo, i64)>>, (usize, i64, i64)) {
         let state = AppState::global(cx).read(cx);
-        let query = self.search.read(cx).value().trim().to_lowercase();
-        let partitions = self.partitions_filter.read(cx).value().trim().to_string();
-        let replication = self.replication_filter.read(cx).value().trim().to_string();
-        let mut topics: Vec<(TopicInfo, i64)> = state
-            .topics
-            .iter()
-            .filter(|t| state.prefs.show_internal_topics || !t.internal)
-            .filter(|t| query.is_empty() || t.name.to_lowercase().contains(&query))
-            .filter(|t| partitions.is_empty() || t.partitions.to_string().contains(&partitions))
-            .filter(|t| replication.is_empty() || t.replication_factor.to_string().contains(&replication))
+        let key = ListKey {
+            topics_rev: state.topics_rev,
+            show_internal: state.prefs.show_internal_topics,
+            query: self.search.read(cx).value().trim().to_lowercase(),
+            partitions: self.partitions_filter.read(cx).value().trim().to_string(),
+            replication: self.replication_filter.read(cx).value().trim().to_string(),
+            sort: self.sort,
+            descending: self.descending,
+        };
+        if let Some(cache) = self.cache.as_ref().filter(|c| c.key == key) {
+            return (cache.rows.clone(), cache.totals);
+        }
+        let visible: Vec<&TopicInfo> = state.topics.iter().filter(|t| key.show_internal || !t.internal).collect();
+        let totals = (
+            visible.len(),
+            visible.iter().map(|t| t.partitions as i64).sum(),
+            visible.iter().filter_map(|t| state.stats.get(&t.name)).map(|s| s.messages).sum(),
+        );
+        let mut topics: Vec<(TopicInfo, i64)> = visible
+            .into_iter()
+            .filter(|t| key.query.is_empty() || t.name.to_lowercase().contains(&key.query))
+            .filter(|t| key.partitions.is_empty() || t.partitions.to_string().contains(&key.partitions))
+            .filter(|t| key.replication.is_empty() || t.replication_factor.to_string().contains(&key.replication))
             .map(|t| (t.clone(), state.stats.get(&t.name).map(|s| s.messages).unwrap_or(-1)))
             .collect();
-        topics.sort_by(|a, b| {
-            let ordering = match self.sort {
-                SortBy::Name => a.0.name.to_lowercase().cmp(&b.0.name.to_lowercase()),
-                SortBy::Partitions => a.0.partitions.cmp(&b.0.partitions),
-                SortBy::Replication => a.0.replication_factor.cmp(&b.0.replication_factor),
-                SortBy::Messages => a.1.cmp(&b.1),
-            };
-            if self.descending { ordering.reverse() } else { ordering }
-        });
-        topics
+        match key.sort {
+            SortBy::Name => topics.sort_by_cached_key(|t| t.0.name.to_lowercase()),
+            SortBy::Partitions => topics.sort_by_key(|t| t.0.partitions),
+            SortBy::Replication => topics.sort_by_key(|t| t.0.replication_factor),
+            SortBy::Messages => topics.sort_by_key(|t| t.1),
+        }
+        if key.descending {
+            topics.reverse();
+        }
+        let rows = Rc::new(topics);
+        self.cache = Some(ListCache { key, rows: rows.clone(), totals });
+        (rows, totals)
     }
 
     fn set_sort(&mut self, sort: SortBy, cx: &mut Context<Self>) {
@@ -135,7 +173,10 @@ impl TopicsPage {
                 "Supprimer",
                 true,
                 IconName::Trash,
-                move |_, cx| delete_topic(target.clone(), cx),
+                {
+                    let shell = shell.clone();
+                    move |_, cx| delete_topic(target.clone(), shell.clone(), cx)
+                },
                 cx,
             )
         });
@@ -192,13 +233,13 @@ fn clear_topic(topic: String, cx: &mut App) {
                     Ok(()) => state.toast(format!("Topic « {topic} » vidé"), Tone::Success, cx),
                     Err(error) => state.toast(error.to_string(), Tone::Error, cx),
                 }
-                state.refresh_topics(cx);
+                state.refresh_topic_stats(vec![topic], cx);
             },
         );
     });
 }
 
-fn delete_topic(topic: String, cx: &mut App) {
+fn delete_topic(topic: String, shell: WeakEntity<Shell>, cx: &mut App) {
     let state = AppState::global(cx);
     let Some(client) = state.read(cx).client() else {
         return;
@@ -210,7 +251,14 @@ fn delete_topic(topic: String, cx: &mut App) {
             move || client.delete_topic(&name),
             move |state, result, cx| {
                 match result {
-                    Ok(()) => state.toast(format!("Topic « {topic} » supprimé"), Tone::Success, cx),
+                    Ok(()) => {
+                        state.toast(format!("Topic « {topic} » supprimé"), Tone::Success, cx);
+                        // Stop the live tail of its detail page, if open (deferred:
+                        // the shell's pages read AppState, which is being updated).
+                        cx.defer(move |cx| {
+                            let _ = shell.update(cx, |shell, cx| shell.forget_topic(&topic, cx));
+                        });
+                    }
                     Err(error) => state.toast(error.to_string(), Tone::Error, cx),
                 }
                 state.refresh_topics(cx);
@@ -229,11 +277,7 @@ impl Render for TopicsPage {
         let loading = state.topics_loading;
         let show_internal = state.prefs.show_internal_topics;
         let brokers = state.cluster.as_ref().map(|c| c.brokers.len()).unwrap_or(0);
-        let visible: Vec<&TopicInfo> = state.topics.iter().filter(|t| show_internal || !t.internal).collect();
-        let topic_count = visible.len();
-        let partition_count: i64 = visible.iter().map(|t| t.partitions as i64).sum();
-        let message_count: i64 = visible.iter().filter_map(|t| state.stats.get(&t.name)).map(|s| s.messages).sum();
-        let topics = Rc::new(self.filtered(cx));
+        let (topics, (topic_count, partition_count, message_count)) = self.list(cx);
         let has_filters = [&self.search, &self.partitions_filter, &self.replication_filter]
             .iter()
             .any(|i| !i.read(cx).value().trim().is_empty());

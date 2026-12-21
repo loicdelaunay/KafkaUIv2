@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use base64::Engine as _;
 use kafka_protocol::records::Record;
-use regex::{Regex, RegexBuilder};
+use regex::bytes::{Regex, RegexBuilder};
 use serde::{Deserialize, Serialize};
 
 use super::client::{KafkaClient, PartKey, PartitionMeta, to_message};
@@ -16,6 +16,10 @@ use crate::error::{Error, Result};
 use crate::model::*;
 
 const CHUNK: i64 = 500;
+/// Estimated bytes per record used to size the fetches of a search round.
+const BYTES_PER_RECORD: i64 = 2048;
+/// Rounds a partition may fail before it is reported as unreadable.
+const MAX_PARTITION_FAILURES: u32 = 2;
 const MAX_TOPICS_PER_SEARCH: usize = 50;
 
 #[derive(Serialize, Deserialize)]
@@ -66,7 +70,7 @@ fn matches(record: &Record, request: &SearchRequest, regex: Option<&Regex>) -> b
     let Some(regex) = regex else {
         return true;
     };
-    let test = |bytes: &[u8]| !bytes.is_empty() && regex.is_match(&String::from_utf8_lossy(bytes));
+    let test = |bytes: &[u8]| !bytes.is_empty() && regex.is_match(bytes);
     if request.search_in_value && record.value.as_deref().map(test).unwrap_or(false) {
         return true;
     }
@@ -89,6 +93,8 @@ struct Cursor {
     next: i64,
     /// Lowest readable offset (log start or `from` bound).
     low: i64,
+    /// Rounds where the partition could not be read to the end.
+    failures: u32,
 }
 
 impl KafkaClient {
@@ -194,11 +200,12 @@ impl KafkaClient {
                 next = next.min(entry.2);
             }
             if next >= low {
-                cursors.push(Cursor { meta: part, next, low });
+                cursors.push(Cursor { meta: part, next, low, failures: 0 });
             }
         }
 
         let mut found: Vec<KafkaMessage> = Vec::new();
+        let mut skipped: Vec<String> = Vec::new();
         let mut scanned = 0usize;
         while scanned < max_scanned && found.len() < max_results {
             let active: Vec<usize> = (0..cursors.len()).filter(|&i| cursors[i].next >= cursors[i].low).collect();
@@ -206,20 +213,37 @@ impl KafkaClient {
                 break;
             }
             let budget = ((max_scanned - scanned) as i64 / active.len() as i64).clamp(1, CHUNK);
+            // Ask for about what the budget needs instead of 1 MB per partition.
+            let max_bytes = (budget * BYTES_PER_RECORD).min(i32::MAX as i64) as i32;
             let ranges: Vec<FetchRange> = active
                 .iter()
                 .map(|&i| {
                     let c = &cursors[i];
                     let start = (c.next - budget + 1).max(c.low);
-                    FetchRange::new(&c.meta, start, c.next + 1)
+                    // Older records of the first batch are kept: the next round
+                    // would fetch that batch again.
+                    FetchRange::new(&c.meta, start, c.next + 1).with_max_bytes(max_bytes).keep_from(c.low)
                 })
                 .collect();
             let starts: HashMap<PartKey, i64> =
                 ranges.iter().map(|r| ((r.topic.clone(), r.partition), r.start)).collect();
-            let mut records = self.fetch_ranges(ranges)?;
+            let read = self.fetch_ranges_detailed(ranges)?;
+            let mut records = read.records;
             for &index in &active {
                 let cursor = &mut cursors[index];
                 let key: PartKey = (cursor.meta.topic.clone(), cursor.meta.partition);
+                if read.incomplete.contains(&key) {
+                    // The newest part of the range may be missing: moving the
+                    // cursor would skip it. Retry, then report the partition.
+                    cursor.failures += 1;
+                    if cursor.failures >= MAX_PARTITION_FAILURES {
+                        log::warn!("search: {}[{}] unreadable, skipped", cursor.meta.topic, cursor.meta.partition);
+                        skipped.push(format!("{}[{}]", cursor.meta.topic, cursor.meta.partition));
+                        cursor.next = cursor.low - 1;
+                    }
+                    continue;
+                }
+                cursor.failures = 0;
                 let range_start = starts.get(&key).copied().unwrap_or(cursor.low);
                 let mut list = records.remove(&key).unwrap_or_default();
                 list.sort_by_key(|r| std::cmp::Reverse(r.offset));
@@ -259,6 +283,13 @@ impl KafkaClient {
                 "Résultats partiels : {scanned} message(s) analysé(s). Continuez pour remonter vers les messages plus anciens."
             ));
         }
+        if !skipped.is_empty() {
+            let unread = format!("Partition(s) illisible(s), non parcourue(s) : {}.", skipped.join(", "));
+            notice = Some(match notice {
+                Some(previous) => format!("{previous} {unread}"),
+                None => unread,
+            });
+        }
         found.sort_by(KafkaMessage::newest_first);
         log::info!("search {:?}: {} match(es) over {scanned} scanned message(s)", request.text, found.len());
         Ok(SearchResult { messages: found, scanned, exhausted, next_cursor, unreadable_topics: unreadable, notice })
@@ -287,6 +318,6 @@ mod tests {
         let request = SearchRequest { text: Some("(".into()), regex: true, ..Default::default() };
         assert!(build_regex(&request).is_err());
         let request = SearchRequest { text: Some("(".into()), ..Default::default() };
-        assert!(build_regex(&request).unwrap().unwrap().is_match("a(b"));
+        assert!(build_regex(&request).unwrap().unwrap().is_match(b"a(b"));
     }
 }

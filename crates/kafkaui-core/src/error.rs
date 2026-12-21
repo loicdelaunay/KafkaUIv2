@@ -4,13 +4,27 @@ use std::fmt;
 #[derive(Debug, Clone)]
 pub struct Error {
     message: String,
+    /// The request reached the broker but no answer came back: it may have
+    /// been applied (a produce must not be retried blindly).
+    uncertain: bool,
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl Error {
     pub fn new(message: impl Into<String>) -> Self {
-        Self { message: message.into() }
+        Self { message: message.into(), uncertain: false }
+    }
+
+    /// Marks an error raised after the request was fully sent (see `is_uncertain`).
+    pub(crate) fn uncertain(mut self) -> Self {
+        self.uncertain = true;
+        self
+    }
+
+    /// True when the broker may have applied the request despite the error.
+    pub fn is_uncertain(&self) -> bool {
+        self.uncertain
     }
 
     pub fn message(&self) -> &str {
@@ -19,7 +33,7 @@ impl Error {
 
     /// Prefix the message with some context ("Cannot read topic 'x': ...").
     pub fn context(self, context: impl fmt::Display) -> Self {
-        Self::new(format!("{context}: {}", self.message))
+        Self { message: format!("{context}: {}", self.message), uncertain: self.uncertain }
     }
 }
 

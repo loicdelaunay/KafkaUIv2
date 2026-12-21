@@ -34,6 +34,7 @@ const CREATE_TOPICS_CAP: i16 = 7;
 const DELETE_TOPICS_CAP: i16 = 5;
 
 const RETRIES: u32 = 8;
+const NOT_CONTROLLER: i16 = 41;
 
 pub(crate) const EARLIEST: i64 = -2;
 pub(crate) const LATEST: i64 = -1;
@@ -154,6 +155,22 @@ impl KafkaClient {
     }
 
     /// Runs `f` on any reachable broker (bootstrap first).
+    /// Runs an admin request on the controller (required by ZooKeeper based
+    /// clusters; KRaft brokers forward it anyway), falling back to any broker.
+    fn with_controller<T>(&self, mut f: impl FnMut(&mut Connection) -> Result<T>) -> Result<T> {
+        let controller = {
+            let state = self.state.read();
+            Some(state.controller_id).filter(|id| *id >= 0 && state.brokers.contains_key(id))
+        };
+        if let Some(id) = controller {
+            match self.with_broker(id, &mut f) {
+                Err(error) if is_connect_error(&error) => {}
+                other => return other,
+            }
+        }
+        self.with_any(f)
+    }
+
     fn with_any<T>(&self, mut f: impl FnMut(&mut Connection) -> Result<T>) -> Result<T> {
         match self.bootstrap_pool.with(&mut f) {
             Ok(value) => Ok(value),
@@ -329,6 +346,15 @@ impl KafkaClient {
             }
             std::thread::sleep(retry_backoff(attempt));
             pending = self.refresh_leaders(retry);
+            if attempt >= 2 {
+                // Offline partitions (no leader) won't come back in a few
+                // hundred ms: stop waiting for them so one offline partition
+                // does not slow every topic refresh down.
+                pending.retain(|p| p.leader >= 0);
+                if pending.is_empty() {
+                    break;
+                }
+            }
         }
         if out.is_empty()
             && let Some(error) = first_error
@@ -436,13 +462,17 @@ impl KafkaClient {
         topics.sort();
         topics.dedup();
         match self.partitions(&topics) {
-            Ok((fresh, _)) => parts
-                .into_iter()
-                .map(|old| match fresh.iter().find(|f| f.topic == old.topic && f.partition == old.partition) {
-                    Some(f) => PartitionMeta { topic: old.topic, ..f.clone() },
-                    None => old,
-                })
-                .collect(),
+            Ok((fresh, _)) => {
+                let fresh: HashMap<(&str, i32), &PartitionMeta> =
+                    fresh.iter().map(|f| ((&*f.topic, f.partition), f)).collect();
+                parts
+                    .into_iter()
+                    .map(|old| match fresh.get(&(&*old.topic, old.partition)) {
+                        Some(f) => PartitionMeta { topic: old.topic.clone(), ..(*f).clone() },
+                        None => old,
+                    })
+                    .collect()
+            }
             Err(_) => parts,
         }
     }
@@ -493,14 +523,7 @@ impl KafkaClient {
             return Ok((Vec::new(), unknown));
         }
         let marks = self.watermarks(&parts)?;
-        let ranges: Vec<FetchRange> = parts
-            .iter()
-            .filter_map(|part| {
-                let (low, high) = *marks.get(&(part.topic.clone(), part.partition))?;
-                (high > low).then(|| FetchRange::new(part, (high - count).max(low), high))
-            })
-            .collect();
-        let records = self.fetch_ranges(ranges)?;
+        let records = self.latest_records(&parts, &marks, count)?;
         let mut messages: Vec<KafkaMessage> = records
             .into_iter()
             .flat_map(|((topic, partition), records)| {
@@ -518,6 +541,70 @@ impl KafkaClient {
         Ok((messages, unknown))
     }
 
+    /// The `count` latest records of each partition. Offsets without a record
+    /// (transaction markers, compaction) are skipped by widening the window
+    /// backwards a few times.
+    fn latest_records(
+        &self,
+        parts: &[PartitionMeta],
+        marks: &HashMap<PartKey, (i64, i64)>,
+        count: i64,
+    ) -> Result<HashMap<PartKey, Vec<Record>>> {
+        const WIDENINGS: usize = 3;
+        let max_bytes = (count.saturating_mul(2048)).min(i32::MAX as i64) as i32;
+        let mut out: HashMap<PartKey, Vec<Record>> = HashMap::new();
+        // (partition, start of the window read so far)
+        let mut windows: Vec<(&PartitionMeta, i64, i64)> = parts
+            .iter()
+            .filter_map(|part| {
+                let (low, high) = *marks.get(&(part.topic.clone(), part.partition))?;
+                (high > low).then_some((part, low, high))
+            })
+            .collect();
+        let mut first_round = true;
+        for round in 0..=WIDENINGS {
+            if windows.is_empty() {
+                break;
+            }
+            let ranges: Vec<FetchRange> = windows
+                .iter()
+                .map(|&(part, low, end)| {
+                    let have = out.get(&(part.topic.clone(), part.partition)).map_or(0, |r| r.len() as i64);
+                    let missing = (count - have).max(1);
+                    // Each widening looks further back than the previous one.
+                    let span = if first_round { missing } else { missing.saturating_mul(4 << round).max(64) };
+                    FetchRange::new(part, (end - span).max(low), end).with_max_bytes(max_bytes)
+                })
+                .collect();
+            let starts: HashMap<PartKey, i64> =
+                ranges.iter().map(|r| ((r.topic.clone(), r.partition), r.start)).collect();
+            let read =
+                if first_round { self.fetch_ranges(ranges)? } else { self.fetch_ranges(ranges).unwrap_or_default() };
+            first_round = false;
+            for (key, mut records) in read {
+                let entry = out.entry(key).or_default();
+                records.append(entry);
+                *entry = records;
+            }
+            windows = windows
+                .into_iter()
+                .filter_map(|(part, low, _)| {
+                    let key = (part.topic.clone(), part.partition);
+                    let start = *starts.get(&key)?;
+                    let have = out.get(&key).map_or(0, |r| r.len() as i64);
+                    (have < count && start > low).then_some((part, low, start))
+                })
+                .collect();
+        }
+        for records in out.values_mut() {
+            records.sort_by_key(|r| r.offset);
+            records.dedup_by_key(|r| r.offset);
+            let extra = records.len().saturating_sub(count as usize);
+            records.drain(..extra);
+        }
+        Ok(out)
+    }
+
     /// Reads one message (topic, partition, offset). `None` when the offset is
     /// outside the log (deleted or compacted).
     pub fn get_message(&self, topic: &str, partition: i32, offset: i64) -> Result<Option<KafkaMessage>> {
@@ -533,7 +620,7 @@ impl KafkaClient {
         if offset < low || offset >= high {
             return Ok(None);
         }
-        let mut records = self.fetch_ranges(vec![FetchRange::new(&part, offset, offset + 1)])?;
+        let mut records = self.fetch_ranges(vec![FetchRange::new(&part, offset, offset + 1).with_limit(1)])?;
         Ok(records
             .remove(&(part.topic.clone(), partition))
             .and_then(|mut r| r.pop())
@@ -558,16 +645,9 @@ impl KafkaClient {
                 (high > low).then(|| FetchRange::new(p, low, high).with_limit(1))
             })
             .collect();
-        let lasts: Vec<FetchRange> = parts
-            .iter()
-            .filter_map(|p| {
-                let (low, high) = *marks.get(&(p.topic.clone(), p.partition))?;
-                (high > low).then(|| FetchRange::new(p, (high - 1).max(low), high))
-            })
-            .collect();
         let (firsts, lasts) = std::thread::scope(|scope| {
             let f = scope.spawn(|| self.fetch_ranges(firsts));
-            let l = self.fetch_ranges(lasts);
+            let l = self.latest_records(&parts, &marks, 1);
             (f.join().unwrap_or_else(|_| Err(Error::new("internal error"))), l)
         });
         let (firsts, lasts) = (firsts.unwrap_or_default(), lasts.unwrap_or_default());
@@ -610,13 +690,17 @@ impl KafkaClient {
                 }
                 p
             }
-            None => {
-                let index = match message.key.as_deref().filter(|k| !k.is_empty()) {
-                    Some(key) => partition_for_key(key.as_bytes(), parts.len() as i32) as usize,
-                    None => self.round_robin.fetch_add(1, Ordering::Relaxed) % parts.len(),
-                };
-                parts[index].partition
-            }
+            None => match message.key.as_deref().filter(|k| !k.is_empty()) {
+                // Same choice as the Java client: murmur2 over the partition ids
+                // (partitions are numbered 0..n).
+                Some(key) => partition_for_key(key.as_bytes(), parts.len() as i32),
+                None => {
+                    let available: Vec<i32> = parts.iter().filter(|p| p.leader >= 0).map(|p| p.partition).collect();
+                    let pool =
+                        if available.is_empty() { parts.iter().map(|p| p.partition).collect() } else { available };
+                    pool[self.round_robin.fetch_add(1, Ordering::Relaxed) % pool.len()]
+                }
+            },
         };
 
         let mut headers = IndexMap::new();
@@ -669,8 +753,22 @@ impl KafkaClient {
             let Some(leader) = parts.iter().find(|p| p.partition == partition_id).map(|p| p.leader) else {
                 continue;
             };
+            if leader < 0 {
+                last_error = Some(Error::new(format!(
+                    "{} : la partition {partition_id} n'a pas de leader (hors ligne)",
+                    context()
+                )));
+                continue;
+            }
             let response = match self.with_broker(leader, |conn| conn.send(&request, PRODUCE_CAP, REQUEST_TIMEOUT)) {
                 Ok((_, response)) => response,
+                Err(error) if error.is_uncertain() => {
+                    // Sending again could publish the message twice.
+                    return Err(Error::new(format!(
+                        "{} : {error} — le message a peut-être été publié, vérifiez le topic avant de renvoyer",
+                        context()
+                    )));
+                }
                 Err(error) => {
                     last_error = Some(error.context(context()));
                     continue;
@@ -687,7 +785,9 @@ impl KafkaClient {
             }
             let detail = result.error_message.as_ref().map(|m| format!(" — {m}")).unwrap_or_default();
             let error = Error::new(format!("{} : {}{detail}", context(), kafka_error_message(result.error_code)));
-            if !is_retriable(result.error_code) {
+            // 7 = REQUEST_TIMED_OUT and 20 = NOT_ENOUGH_REPLICAS_AFTER_APPEND:
+            // the record is already in the leader's log, a retry would duplicate it.
+            if !is_retriable(result.error_code) || matches!(result.error_code, 7 | 20) {
                 return Err(error);
             }
             log::debug!("produce retry {attempt}: {error}");
@@ -701,12 +801,14 @@ impl KafkaClient {
             let response = self.metadata(Some(vec![topic.to_string()]), true)?;
             let meta = response.topics.iter().find(|t| t.name.as_ref().map(|n| n.0.as_str() == topic).unwrap_or(false));
             if let Some(meta) = meta {
+                // A freshly created topic has no leaders for a moment; a partition
+                // still offline after a few attempts is reported when used.
                 let ready = meta.error_code == 0
                     && !meta.partitions.is_empty()
-                    && meta.partitions.iter().all(|p| p.leader_id.0 >= 0);
+                    && (attempt >= 3 || meta.partitions.iter().all(|p| p.leader_id.0 >= 0));
                 if ready {
                     let arc: Arc<str> = Arc::from(topic);
-                    return Ok(meta
+                    let mut parts: Vec<PartitionMeta> = meta
                         .partitions
                         .iter()
                         .map(|p| PartitionMeta {
@@ -716,7 +818,9 @@ impl KafkaClient {
                             replicas: p.replica_nodes.iter().map(|r| r.0).collect(),
                             isr: p.isr_nodes.iter().map(|r| r.0).collect(),
                         })
-                        .collect());
+                        .collect();
+                    parts.sort_by_key(|p| p.partition);
+                    return Ok(parts);
                 }
                 // 3 = UNKNOWN_TOPIC_OR_PARTITION, 5 = LEADER_NOT_AVAILABLE (creation in progress)
                 let retriable = matches!(meta.error_code, 0 | 3 | 5);
@@ -806,9 +910,15 @@ impl KafkaClient {
                             .collect(),
                     ),
             ]);
-        let (_, response) = self
-            .with_any(|conn| conn.send(&request, CREATE_TOPICS_CAP, REQUEST_TIMEOUT))
-            .map_err(|e| e.context(context()))?;
+        let send = || {
+            self.with_controller(|conn| conn.send(&request, CREATE_TOPICS_CAP, REQUEST_TIMEOUT))
+                .map_err(|e| e.context(context()))
+        };
+        let (_, mut response) = send()?;
+        if response.topics.first().is_some_and(|t| t.error_code == NOT_CONTROLLER) {
+            let _ = self.metadata(Some(Vec::new()), false);
+            response = send()?.1;
+        }
         if let Some(result) = response.topics.first().filter(|t| t.error_code != 0) {
             let detail = result.error_message.as_ref().map(|m| format!(" — {m}")).unwrap_or_default();
             return Err(Error::new(format!("{} : {}{detail}", context(), kafka_error_message(result.error_code))));
@@ -823,9 +933,15 @@ impl KafkaClient {
         let request = DeleteTopicsRequest::default()
             .with_timeout_ms(REQUEST_TIMEOUT.as_millis() as i32)
             .with_topic_names(vec![topic_name(name)]);
-        let (_, response) = self
-            .with_any(|conn| conn.send(&request, DELETE_TOPICS_CAP, REQUEST_TIMEOUT))
-            .map_err(|e| e.context(context()))?;
+        let send = || {
+            self.with_controller(|conn| conn.send(&request, DELETE_TOPICS_CAP, REQUEST_TIMEOUT))
+                .map_err(|e| e.context(context()))
+        };
+        let (_, mut response) = send()?;
+        if response.responses.first().is_some_and(|t| t.error_code == NOT_CONTROLLER) {
+            let _ = self.metadata(Some(Vec::new()), false);
+            response = send()?.1;
+        }
         if let Some(result) = response.responses.first().filter(|t| t.error_code != 0) {
             return Err(Error::new(format!("{} : {}", context(), kafka_error_message(result.error_code))));
         }

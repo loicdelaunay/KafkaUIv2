@@ -3,7 +3,7 @@
 //! parallel). This is the workhorse behind "latest N", search, overview and
 //! single message reads.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,8 @@ use crate::error::{Error, Result, kafka_error_message};
 
 pub(crate) const FETCH_CAP: i16 = 12;
 const DEFAULT_PARTITION_MAX_BYTES: i32 = 1024 * 1024;
+/// Smallest per partition size asked for (grows when a message is larger).
+pub(crate) const MIN_PARTITION_MAX_BYTES: i32 = 64 * 1024;
 const MAX_PARTITION_MAX_BYTES: i32 = 64 * 1024 * 1024;
 const REQUEST_MAX_BYTES: i32 = 64 * 1024 * 1024;
 const RANGE_DEADLINE: Duration = Duration::from_secs(60);
@@ -34,6 +36,9 @@ pub(crate) struct FetchRange {
     pub end: i64,
     /// Stop after this many records.
     pub limit: Option<usize>,
+    /// Also keep records from this offset up to `start` when the first batch
+    /// returned contains them (backwards readers avoid fetching it twice).
+    keep_from: i64,
     max_bytes: i32,
     errors: u32,
 }
@@ -47,13 +52,30 @@ impl FetchRange {
             start,
             end,
             limit: None,
+            keep_from: start,
             max_bytes: DEFAULT_PARTITION_MAX_BYTES,
             errors: 0,
         }
     }
 
+    /// Stops after `limit` records; a small limit also asks for less data.
     pub fn with_limit(mut self, limit: usize) -> Self {
         self.limit = Some(limit);
+        if limit <= 16 {
+            self.max_bytes = MIN_PARTITION_MAX_BYTES;
+        }
+        self
+    }
+
+    /// Per partition size of each fetch (it still grows for a larger message).
+    pub fn with_max_bytes(mut self, max_bytes: i32) -> Self {
+        self.max_bytes = max_bytes.clamp(MIN_PARTITION_MAX_BYTES, DEFAULT_PARTITION_MAX_BYTES);
+        self
+    }
+
+    /// See `keep_from`.
+    pub fn keep_from(mut self, offset: i64) -> Self {
+        self.keep_from = offset.min(self.start);
         self
     }
 
@@ -68,7 +90,6 @@ pub(crate) struct PartitionData {
     pub partition: i32,
     pub error_code: i16,
     pub high_watermark: i64,
-    pub log_start_offset: i64,
     pub records: Vec<Record>,
     /// Offset following the last complete batch (None when nothing decoded).
     pub next_offset: Option<i64>,
@@ -124,7 +145,6 @@ pub(crate) fn fetch_once(
                 partition: p.partition_index,
                 error_code: p.error_code,
                 high_watermark: p.high_watermark,
-                log_start_offset: p.log_start_offset,
                 records: Vec::new(),
                 next_offset: None,
                 truncated: false,
@@ -176,11 +196,24 @@ fn decode_batches(mut bytes: Bytes, data: &mut PartitionData) {
     data.truncated = had_bytes && !decoded_any;
 }
 
+/// Records read by `fetch_ranges_detailed`, and the ranges that could not be
+/// read to their end (errors, deadline, oversized message).
+pub(crate) struct RangeRead {
+    pub records: HashMap<PartKey, Vec<Record>>,
+    pub incomplete: HashSet<PartKey>,
+}
+
 impl KafkaClient {
     /// Reads every `[start, end)` range (records with offset in range, control
     /// records skipped). Ranges with errors are simply cut short.
     pub(crate) fn fetch_ranges(&self, ranges: Vec<FetchRange>) -> Result<HashMap<PartKey, Vec<Record>>> {
+        self.fetch_ranges_detailed(ranges).map(|read| read.records)
+    }
+
+    /// Like `fetch_ranges`, also reporting the ranges cut short.
+    pub(crate) fn fetch_ranges_detailed(&self, ranges: Vec<FetchRange>) -> Result<RangeRead> {
         let mut out: HashMap<PartKey, Vec<Record>> = HashMap::new();
+        let mut incomplete: HashSet<PartKey> = HashSet::new();
         let mut pending: Vec<FetchRange> = ranges.into_iter().filter(|r| r.end > r.start).collect();
         let deadline = Instant::now() + RANGE_DEADLINE;
         let mut first_error: Option<Error> = None;
@@ -198,11 +231,11 @@ impl KafkaClient {
                     t
                 };
                 if let Ok((parts, _)) = self.partitions(&topics) {
+                    let leaders: HashMap<(&str, i32), i32> =
+                        parts.iter().map(|p| ((&*p.topic, p.partition), p.leader)).collect();
                     for range in &mut pending {
-                        if let Some(part) =
-                            parts.iter().find(|p| p.topic == range.topic && p.partition == range.partition)
-                        {
-                            range.leader = part.leader;
+                        if let Some(leader) = leaders.get(&(&*range.topic, range.partition)) {
+                            range.leader = *leader;
                         }
                     }
                 }
@@ -230,6 +263,8 @@ impl KafkaClient {
             });
 
             let mut progressed = false;
+            let mut out_of_range: Vec<usize> = Vec::new();
+            let index: HashMap<PartKey, usize> = pending.iter().enumerate().map(|(i, r)| (r.key(), i)).collect();
             for (leader, result) in results {
                 let responses = match result {
                     Ok(responses) => responses,
@@ -244,21 +279,16 @@ impl KafkaClient {
                     }
                 };
                 for data in responses {
-                    let Some(range) =
-                        pending.iter_mut().find(|r| r.partition == data.partition && *r.topic == *data.topic)
-                    else {
+                    let Some(&range_index) = index.get(&(data.topic.clone(), data.partition)) else {
                         continue;
                     };
+                    let range = &mut pending[range_index];
                     match data.error_code {
                         0 => {}
                         1 => {
-                            // OFFSET_OUT_OF_RANGE: records were deleted, jump to the log start.
-                            if data.log_start_offset > range.start {
-                                range.start = data.log_start_offset;
-                                progressed = true;
-                            } else {
-                                range.end = range.start;
-                            }
+                            // OFFSET_OUT_OF_RANGE: the response has no usable
+                            // log start, resolved below with ListOffsets.
+                            out_of_range.push(range_index);
                             continue;
                         }
                         code => {
@@ -272,6 +302,7 @@ impl KafkaClient {
                                     data.partition,
                                     kafka_error_message(code)
                                 ))));
+                                incomplete.insert(range.key());
                                 range.end = range.start;
                             }
                             continue;
@@ -282,8 +313,11 @@ impl KafkaClient {
                     }
                     let key = range.key();
                     let entry = out.entry(key).or_default();
+                    let keep_from = range.keep_from.min(range.start);
+                    // Lower bound used once: later fetches start on batch boundaries.
+                    range.keep_from = i64::MAX;
                     for record in data.records {
-                        if record.offset >= range.start && record.offset < range.end {
+                        if record.offset >= keep_from && record.offset < range.end {
                             if let Some(limit) = range.limit
                                 && entry.len() >= limit
                             {
@@ -303,6 +337,7 @@ impl KafkaClient {
                             range.max_bytes = (range.max_bytes * 4).min(MAX_PARTITION_MAX_BYTES);
                             progressed = true;
                         } else {
+                            incomplete.insert(range.key());
                             range.end = range.start;
                         }
                     } else if data.high_watermark >= 0 && data.high_watermark <= range.start {
@@ -316,6 +351,38 @@ impl KafkaClient {
                 }
             }
 
+            if !out_of_range.is_empty() {
+                // Records were deleted under the range (retention, purge) or the
+                // topic was recreated: continue from the real log start.
+                let parts: Vec<PartitionMeta> = out_of_range
+                    .iter()
+                    .map(|&i| PartitionMeta {
+                        topic: pending[i].topic.clone(),
+                        partition: pending[i].partition,
+                        leader: pending[i].leader,
+                        replicas: Vec::new(),
+                        isr: Vec::new(),
+                    })
+                    .collect();
+                let earliest = self.list_offsets(&parts, super::client::EARLIEST).unwrap_or_default();
+                for &i in &out_of_range {
+                    let range = &mut pending[i];
+                    match earliest.get(&range.key()) {
+                        Some(&low) if low > range.start => {
+                            range.start = low;
+                            progressed = true;
+                        }
+                        Some(_) => range.end = range.start,
+                        None => range.errors += 1,
+                    }
+                }
+            }
+
+            for range in &pending {
+                if range.start < range.end && range.errors >= MAX_RANGE_ERRORS {
+                    incomplete.insert(range.key());
+                }
+            }
             pending.retain(|r| r.start < r.end && r.errors < MAX_RANGE_ERRORS);
             if !progressed && !refresh_needed {
                 // Nothing moved (empty responses): avoid spinning forever.
@@ -324,6 +391,8 @@ impl KafkaClient {
                 }
             }
         }
+        // Ranges still pending ran out of time.
+        incomplete.extend(pending.iter().map(FetchRange::key));
 
         if out.is_empty()
             && let Some(error) = first_error
@@ -334,6 +403,6 @@ impl KafkaClient {
             records.sort_by_key(|r| r.offset);
             records.dedup_by_key(|r| r.offset);
         }
-        Ok(out)
+        Ok(RangeRead { records: out, incomplete })
     }
 }

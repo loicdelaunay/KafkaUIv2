@@ -168,3 +168,92 @@ fn unreachable_broker_gives_readable_error() {
     let error = KafkaClient::connect("127.0.0.1:1").err().expect("must fail");
     assert!(error.to_string().contains("127.0.0.1:1"), "{error}");
 }
+
+/// Waits for a tail event matching `predicate`.
+fn wait_event(
+    receiver: &async_channel::Receiver<TailEvent>,
+    timeout: Duration,
+    mut predicate: impl FnMut(&TailEvent) -> bool,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match receiver.try_recv() {
+            Ok(event) if predicate(&event) => return true,
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    false
+}
+
+fn has_value(event: &TailEvent, value: &str) -> bool {
+    matches!(event, TailEvent::Messages(messages) if messages.iter().any(|m| m.value.as_deref() == Some(value)))
+}
+
+fn send(client: &KafkaClient, topic: &str, key: Option<&str>, value: &str) -> kafkaui_core::Result<i32> {
+    client
+        .produce(&OutgoingMessage {
+            topic: topic.to_string(),
+            key: key.map(str::to_string),
+            value: value.to_string(),
+            ..Default::default()
+        })
+        .map(|r| r.partition)
+}
+
+#[test]
+fn keyed_messages_use_the_java_partitioner() {
+    let Some(bootstrap) = bootstrap() else {
+        return;
+    };
+    let client = KafkaClient::connect(&bootstrap).expect("connect");
+    let topic = unique("kafkaui-keys");
+    client.create_topic(&topic, 6, 1, &[]).expect("create topic");
+    for i in 0..40 {
+        let key = format!("customer-{i}");
+        let partition = send(&client, &topic, Some(&key), "{}").expect("produce");
+        let expected = ((kafkaui_core::kafka::murmur2(key.as_bytes()) & 0x7fff_ffff) % 6) as i32;
+        assert_eq!(partition, expected, "key {key}");
+    }
+    // "Latest N" returns exactly N records per partition when there are more.
+    let (messages, _) = client.latest_messages(std::slice::from_ref(&topic), 2).expect("latest");
+    let mut per_partition = std::collections::HashMap::new();
+    for message in &messages {
+        *per_partition.entry(message.partition).or_insert(0) += 1;
+    }
+    assert!(per_partition.values().all(|count| *count <= 2), "{per_partition:?}");
+    assert!(!messages.is_empty());
+    let _ = client.delete_topic(&topic);
+}
+
+#[test]
+fn tail_reports_a_deleted_topic_and_follows_its_recreation() {
+    let Some(bootstrap) = bootstrap() else {
+        return;
+    };
+    let client = Arc::new(KafkaClient::connect(&bootstrap).expect("connect"));
+    let topic = unique("kafkaui-recreate");
+    client.create_topic(&topic, 1, 1, &[]).expect("create topic");
+    wait_for(Duration::from_secs(20), || send(&client, &topic, None, "warmup").ok()).expect("topic ready");
+
+    let (sender, receiver) = async_channel::bounded(64);
+    let tail = client.tail(TailTarget::Topics(vec![topic.clone()]), sender);
+    std::thread::sleep(Duration::from_secs(2));
+    send(&client, &topic, None, "before").expect("produce before");
+    assert!(wait_event(&receiver, Duration::from_secs(20), |e| has_value(e, "before")), "message before deletion");
+
+    client.delete_topic(&topic).expect("delete topic");
+    assert!(
+        wait_event(&receiver, Duration::from_secs(30), |e| {
+            matches!(e, TailEvent::Error(message) if message.contains("introuvable"))
+        }),
+        "missing topic reported"
+    );
+
+    // Recreate it (deletion is asynchronous) and publish into the new topic.
+    wait_for(Duration::from_secs(60), || client.create_topic(&topic, 1, 1, &[]).ok()).expect("recreate topic");
+    wait_for(Duration::from_secs(30), || send(&client, &topic, None, "after").ok()).expect("produce after");
+    assert!(wait_event(&receiver, Duration::from_secs(30), |e| has_value(e, "after")), "message after recreation");
+    tail.stop();
+    let _ = client.delete_topic(&topic);
+}

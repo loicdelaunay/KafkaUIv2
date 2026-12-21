@@ -17,7 +17,10 @@ use crate::error::{Error, Result, kafka_error_message};
 pub const CLIENT_ID: &str = "kafkaui";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(30);
-const MAX_RESPONSE_SIZE: usize = 512 * 1024 * 1024;
+/// Extra time granted to the socket over the timeout given to the broker, so
+/// that the broker's own timeout answer arrives before the socket gives up.
+const IO_MARGIN: Duration = Duration::from_secs(10);
+const MAX_RESPONSE_SIZE: usize = 128 * 1024 * 1024;
 const MAX_IDLE_CONNECTIONS: usize = 4;
 
 /// Supported version ranges advertised by a broker (api key -> (min, max)).
@@ -29,6 +32,9 @@ pub struct Connection {
     versions: Arc<ApiVersions>,
     pub addr: String,
     pub broken: bool,
+    /// The last failure looks like an idle connection closed by the broker
+    /// (nothing was answered): the request can safely be sent again.
+    pub stale: bool,
 }
 
 impl Connection {
@@ -73,6 +79,7 @@ impl Connection {
             versions: Arc::new(HashMap::new()),
             addr: addr.to_string(),
             broken: false,
+            stale: false,
         })
     }
 
@@ -126,6 +133,7 @@ impl Connection {
     }
 
     pub fn send_versioned<R: Request>(&mut self, request: &R, version: i16, timeout: Duration) -> Result<R::Response> {
+        self.stale = false;
         let result = self.exchange(request, version, timeout);
         if result.is_err() {
             self.broken = true;
@@ -154,17 +162,28 @@ impl Connection {
         buf[0..4].copy_from_slice(&size.to_be_bytes());
 
         self.stream.set_write_timeout(Some(timeout)).ok();
-        self.stream.set_read_timeout(Some(timeout)).ok();
-        self.stream.write_all(&buf).map_err(|e| io_error(&self.addr, e))?;
+        self.stream.set_read_timeout(Some(timeout + IO_MARGIN)).ok();
+        if let Err(error) = self.stream.write_all(&buf) {
+            // The broker never got the whole request.
+            self.stale = true;
+            return Err(io_error(&self.addr, error));
+        }
 
         let mut size_buf = [0u8; 4];
-        self.stream.read_exact(&mut size_buf).map_err(|e| io_error(&self.addr, e))?;
+        if let Err(error) = self.stream.read_exact(&mut size_buf) {
+            if is_closed(&error) {
+                // Idle connection closed by the broker before reading the request.
+                self.stale = true;
+                return Err(io_error(&self.addr, error));
+            }
+            return Err(io_error(&self.addr, error).uncertain());
+        }
         let size = i32::from_be_bytes(size_buf);
         if size < 0 || size as usize > MAX_RESPONSE_SIZE {
-            return Err(Error::new(format!("invalid response size {size} from '{}'", self.addr)));
+            return Err(Error::new(invalid_size_message(&self.addr, size_buf)).uncertain());
         }
         let mut payload = vec![0u8; size as usize];
-        self.stream.read_exact(&mut payload).map_err(|e| io_error(&self.addr, e))?;
+        self.stream.read_exact(&mut payload).map_err(|e| io_error(&self.addr, e).uncertain())?;
         let mut bytes = Bytes::from(payload);
         let response_header = ResponseHeader::decode(&mut bytes, R::Response::header_version(version))
             .map_err(|e| Error::new(format!("cannot decode response header: {e}")))?;
@@ -191,6 +210,28 @@ fn io_error(addr: &str, error: std::io::Error) -> Error {
     }
 }
 
+fn is_closed(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::ConnectionAborted
+            | std::io::ErrorKind::BrokenPipe
+    )
+}
+
+/// Explains an impossible response size, recognising the usual mistakes
+/// (TLS or HTTP port instead of a plaintext Kafka listener).
+fn invalid_size_message(addr: &str, size: [u8; 4]) -> String {
+    if size[0] == 0x15 && size[1] == 0x03 {
+        format!("'{addr}' répond en TLS : ce port attend une connexion chiffrée (SSL), non prise en charge")
+    } else if &size == b"HTTP" {
+        format!("'{addr}' est un serveur HTTP, pas un broker Kafka")
+    } else {
+        format!("réponse invalide de '{addr}' (taille {}) : est-ce bien un broker Kafka ?", i32::from_be_bytes(size))
+    }
+}
+
 pub fn api_name(key: i16) -> String {
     ApiKey::try_from(key).map(|k| format!("{k:?}")).unwrap_or_else(|_| key.to_string())
 }
@@ -212,10 +253,15 @@ impl ConnPool {
 
     /// Takes an idle connection (or opens one).
     pub fn take(&self) -> Result<Connection> {
+        self.take_tracked().map(|(conn, _)| conn)
+    }
+
+    /// Like `take`, also telling whether the connection was reused from the pool.
+    fn take_tracked(&self) -> Result<(Connection, bool)> {
         if let Some(conn) = self.idle.lock().pop() {
-            return Ok(conn);
+            return Ok((conn, true));
         }
-        Connection::open(&self.addr)
+        Connection::open(&self.addr).map(|conn| (conn, false))
     }
 
     /// Returns a connection to the pool unless it is broken.
@@ -230,17 +276,18 @@ impl ConnPool {
     }
 
     /// Runs `f` with a pooled connection. A connection that failed at the
-    /// network level is dropped; a stale idle connection is retried once.
+    /// network level is dropped; an idle connection that the broker had closed
+    /// (nothing answered, request not applied) is retried once. Timeouts are
+    /// never retried here: the broker may have applied the request.
     pub fn with<T>(&self, mut f: impl FnMut(&mut Connection) -> Result<T>) -> Result<T> {
-        let mut conn = self.take()?;
+        let (mut conn, reused) = self.take_tracked()?;
         match f(&mut conn) {
             Ok(value) => {
                 self.give_back(conn);
                 Ok(value)
             }
-            Err(error) if conn.broken => {
-                // The idle connection may have been closed by the broker: retry
-                // once with a fresh connection.
+            Err(error) if conn.broken && conn.stale && reused => {
+                log::debug!("idle connection to {} was closed, reconnecting: {error}", self.addr);
                 let mut fresh = Connection::open(&self.addr)?;
                 let result = f(&mut fresh);
                 if result.is_ok() {

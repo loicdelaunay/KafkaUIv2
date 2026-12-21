@@ -3932,7 +3932,7 @@ dependencies = [
 
 [[package]]
 name = "kafkaui"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -3951,7 +3951,7 @@ dependencies = [
 
 [[package]]
 name = "kafkaui-core"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "anyhow",
  "async-channel",

@@ -6,6 +6,8 @@ La section de chaque version sert de notes de release (et de changelog affiché 
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-21
+
 ### Corrections
 - « Vider » depuis l'onglet Partitions d'un topic ne ferme plus l'application.
 - Un message n'est plus publié en double quand le broker répond lentement : un envoi qui a pu aboutir n'est
